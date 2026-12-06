@@ -45,8 +45,6 @@ pub enum View {
     Preview,
     /// The editor and the rendered file side by side.
     Split,
-    /// Markdown edited as formatted text.
-    Rich,
 }
 
 impl View {
@@ -55,7 +53,6 @@ impl View {
             View::Source => "Source",
             View::Preview => "Preview",
             View::Split => "Split",
-            View::Rich => "Rich",
         }
     }
 
@@ -64,7 +61,6 @@ impl View {
             View::Source => "source",
             View::Preview => "preview",
             View::Split => "split",
-            View::Rich => "rich",
         }
     }
 
@@ -73,7 +69,6 @@ impl View {
             "source" => View::Source,
             "preview" => View::Preview,
             "split" => View::Split,
-            "rich" => View::Rich,
             _ => return None,
         })
     }
@@ -152,7 +147,10 @@ impl Kind {
     /// default.
     pub fn views(self) -> &'static [View] {
         match self {
-            Kind::Markdown => &[View::Rich, View::Source, View::Split],
+            // Read first: the document rendered whole, where any of it
+            // is selected and copied as text is. It is written as Markdown,
+            // alone or with the rendering beside it.
+            Kind::Markdown => &[View::Preview, View::Source, View::Split],
             Kind::Mermaid | Kind::Svg => &[View::Split, View::Preview, View::Source],
             Kind::Notebook | Kind::Table { .. } | Kind::Env | Kind::Log => {
                 &[View::Preview, View::Source, View::Split]
@@ -218,11 +216,12 @@ mod tests {
 
     #[test]
     fn text_kinds_have_their_views() {
-        assert_eq!(Kind::Markdown.views()[0], View::Rich);
+        // Markdown opens to read.
+        assert_eq!(Kind::Markdown.views()[0], View::Preview);
         assert!(Kind::Text.views().is_empty());
         assert!(Kind::Image.views().is_empty());
         assert!(Kind::Json.is_text() && !Kind::Pdf.is_text());
-        for view in [View::Source, View::Preview, View::Split, View::Rich] {
+        for view in [View::Source, View::Preview, View::Split] {
             assert_eq!(View::from_key(view.key()), Some(view));
         }
     }

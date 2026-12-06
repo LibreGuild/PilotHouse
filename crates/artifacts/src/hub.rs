@@ -68,6 +68,10 @@ pub struct Host {
     pub open_in_workspace: Rc<OpenInWorkspace>,
     /// Moves folders to the system's trash.
     pub trash: fn(&[PathBuf]) -> Result<()>,
+    /// An artifact is about to be deleted: what the app runs in its folder
+    /// (the window of a deck or a board, the agents of its chats) stops
+    /// first. Windows moves no folder a program still works in.
+    pub letting_go: fn(&Artifact, &mut App),
     /// An artifact was renamed in the list; the path is its folder before
     /// (what is kept by folder elsewhere, a deck's chats, goes with it, and
     /// a deck takes the name as its own).
@@ -110,7 +114,14 @@ pub fn start(root: PathBuf, cx: &mut App) {
                 }
             }),
         };
-        artifacts.reload(SERVED_AT_START, cx).detach();
+        // The latest are served, and what was shared is shared again.
+        let resumed = artifacts.resume_sharing(cx);
+        cx.background_spawn(async move {
+            if let Err(err) = resumed.await {
+                tracing::warn!("could not read the artifacts: {err:#}");
+            }
+        })
+        .detach();
         artifacts
     });
     cx.set_global(Hub {
@@ -280,8 +291,9 @@ impl Artifacts {
     /// (or, shared already, changes how): `take_part` lets them send and
     /// write what is shared, and `new_link` gives it another key, so the
     /// link given before stops working. Its address there is open until
-    /// [`Self::unshare`], or until the app quits: nothing is shared again
-    /// by itself.
+    /// [`Self::unshare`]: it is noted in the artifact's own file, and what
+    /// was shared when the app quit is shared again when it starts
+    /// ([`Self::resume_sharing`]), so a link given out goes on working.
     pub fn share(
         &mut self,
         id: &str,
@@ -298,33 +310,35 @@ impl Artifacts {
                 .iter()
                 .find(|artifact| artifact.id() == id)
                 .context("the artifact is not there any more")?;
-            let manifest = &artifact.manifest;
-            let key = if new_link || manifest.share_key.is_empty() {
+            let key = if new_link || artifact.manifest.share_key.is_empty() {
                 sharing::new_key()?
             } else {
-                manifest.share_key.clone()
+                artifact.manifest.share_key.clone()
             };
-            // Every port an artifact has, but the one it was shared on.
-            let mut taken: HashSet<u16> = list
-                .iter()
-                .flat_map(|artifact| [artifact.manifest.port, artifact.manifest.share_port])
-                .filter(|port| *port != 0)
-                .collect();
-            if manifest.share_port != manifest.port {
-                taken.remove(&manifest.share_port);
-            }
-            let share = Share {
-                key: key.clone(),
-                take_part,
-            };
-            let port = server.share(artifact, share, &taken)?;
-            if key != manifest.share_key || port != manifest.share_port {
-                library::set_share(artifact, &key, port)?;
-            }
+            open_door(&server, &list, artifact, key, take_part)?;
             Ok((vec![id], 0))
         });
+        self.then_find_the_network(shared, cx)
+    }
+
+    /// Shares again what was shared when the app last quit, each on the
+    /// link it had (its key and port are kept; this computer's address is
+    /// the network's to give).
+    fn resume_sharing(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let server = self.server.clone();
+        let resumed = self.change(cx, move |root| Ok((resume(root, &server), SERVED_AT_START)));
+        self.then_find_the_network(resumed, cx)
+    }
+
+    /// After `work`, asks which address this computer has on the network:
+    /// a link carries it.
+    fn then_find_the_network(
+        &self,
+        work: Task<Result<()>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         cx.spawn(async move |this, cx| {
-            shared.await?;
+            work.await?;
             let network = cx.background_spawn(async { sharing::network() }).await;
             this.update(cx, |this, cx| {
                 this.network = network;
@@ -334,9 +348,22 @@ impl Artifacts {
     }
 
     /// Ends the sharing of artifact `id`: its address on the network
-    /// closes, and those who had it open are let go.
+    /// closes, those who had it open are let go, and it is not shared
+    /// again at the next start.
     pub fn unshare(&mut self, id: &str, cx: &mut Context<Self>) {
         self.server.unshare(id);
+        if let Some(artifact) = self.find(id).cloned() {
+            let noted = self.change(cx, move |_| {
+                library::set_unshared(&artifact)?;
+                Ok((Vec::new(), 0))
+            });
+            cx.background_spawn(async move {
+                if let Err(err) = noted.await {
+                    tracing::warn!("could not note that an artifact is shared no more: {err:#}");
+                }
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -438,7 +465,11 @@ impl Artifacts {
             return Task::ready(Ok(()));
         };
         let (id, before) = (id.to_string(), artifact.folder.clone());
+        let server = self.server.clone();
         let renamed = self.change(cx, move |_| {
+            // Its folder takes the new name: a kind's watcher lets go of
+            // the old one first (Windows renames no folder that is watched).
+            server.let_go(artifact.id());
             library::rename(&artifact, &title)?;
             Ok((Vec::new(), 0))
         });
@@ -502,12 +533,16 @@ impl Artifacts {
         let (Some(artifact), Some(host)) = (self.find(id).cloned(), host(cx)) else {
             return Task::ready(Ok(()));
         };
-        // Its files are let go of first: Windows moves no folder a file of
-        // which is being sent.
+        // Everything that works in its folder lets go of it first: Windows
+        // moves no folder a file of which is being sent, that is watched,
+        // or that a program was started in. The app's own (a deck's window,
+        // its chats' agents), then the server, then what a kind watches.
+        (host.letting_go)(&artifact, cx);
         self.server.stop(artifact.id());
-        let trash = host.trash;
+        let (trash, server) = (host.trash, self.server.clone());
         self.change(cx, move |_| {
-            trash(std::slice::from_ref(&artifact.folder))?;
+            server.let_go(artifact.id());
+            trash_when_free(trash, &artifact.folder)?;
             Ok((Vec::new(), 0))
         })
     }
@@ -535,6 +570,83 @@ impl Artifacts {
                 cx.notify();
             })
         })
+    }
+}
+
+/// Opens `artifact` (served, one of `list`) to the network with `key`, and
+/// notes in its own file that it is shared and how.
+fn open_door(
+    server: &Server,
+    list: &[Artifact],
+    artifact: &Artifact,
+    key: String,
+    take_part: bool,
+) -> Result<u16> {
+    let manifest = &artifact.manifest;
+    // Every port an artifact has, but the one it was shared on.
+    let mut taken: HashSet<u16> = list
+        .iter()
+        .flat_map(|artifact| [artifact.manifest.port, artifact.manifest.share_port])
+        .filter(|port| *port != 0)
+        .collect();
+    if manifest.share_port != manifest.port {
+        taken.remove(&manifest.share_port);
+    }
+    let share = Share {
+        key: key.clone(),
+        take_part,
+    };
+    let port = server.share(artifact, share, &taken)?;
+    if key != manifest.share_key
+        || port != manifest.share_port
+        || !manifest.shared
+        || manifest.share_look_only == take_part
+    {
+        library::set_share(artifact, &key, port, take_part)?;
+    }
+    Ok(port)
+}
+
+/// Opens to the network again every artifact in `root` whose file says it
+/// is shared, as it says; their ids.
+fn resume(root: &Path, server: &Server) -> Vec<String> {
+    let shared: Vec<String> = library::list(root)
+        .iter()
+        .filter(|artifact| artifact.manifest.shared && !artifact.manifest.share_key.is_empty())
+        .map(|artifact| artifact.id().to_string())
+        .collect();
+    if shared.is_empty() {
+        return shared;
+    }
+    // Served first: the door on the network stands beside the one here.
+    let list = load(root, server, &shared, 0);
+    for artifact in &list {
+        let manifest = &artifact.manifest;
+        if !shared.iter().any(|id| id == artifact.id()) {
+            continue;
+        }
+        let (key, take_part) = (manifest.share_key.clone(), !manifest.share_look_only);
+        if let Err(err) = open_door(server, &list, artifact, key, take_part) {
+            tracing::warn!("could not share {} again: {err:#}", manifest.title);
+        }
+    }
+    shared
+}
+
+/// Moves `folder` to the trash. On Windows a program that was just told to
+/// let go of it (an agent started in it, a watcher's thread) may hold it a
+/// moment longer: tried again for a couple of seconds before it is an error.
+fn trash_when_free(trash: fn(&[PathBuf]) -> Result<()>, folder: &Path) -> Result<()> {
+    let tries = if cfg!(windows) { 8 } else { 1 };
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        match trash(&[folder.to_path_buf()]) {
+            Err(_) if tried < tries && folder.exists() => {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            done => return done,
+        }
     }
 }
 
@@ -583,6 +695,54 @@ fn load(root: &Path, server: &Server, serve: &[String], recent: usize) -> Vec<Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is shared when the app quits is shared again when it starts,
+    /// with the key and the port it had (so its link goes on working), and
+    /// what its owner stopped sharing is not.
+    #[test]
+    fn what_was_shared_is_shared_again_on_the_same_link() {
+        let base = std::env::temp_dir().join(format!("ph-artifact-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (work, root) = (base.join("work"), base.join("root"));
+        std::fs::create_dir_all(&work).unwrap();
+        let mut ids = Vec::new();
+        for name in ["kept", "stopped", "never"] {
+            std::fs::write(work.join(format!("{name}.html")), name).unwrap();
+            let published = library::publish(
+                &root,
+                &Publish {
+                    source: work.join(format!("{name}.html")),
+                    ..Publish::default()
+                },
+            )
+            .unwrap();
+            ids.push(published.artifact.id().to_string());
+        }
+        let first = Server::default();
+        let list = load(&root, &first, &ids, 0);
+        let of = |list: &[Artifact], id: &str| list.iter().find(|a| a.id() == id).cloned().unwrap();
+        let port = open_door(&first, &list, &of(&list, &ids[0]), "key-one".into(), false).unwrap();
+        open_door(&first, &list, &of(&list, &ids[1]), "key-two".into(), true).unwrap();
+        // The second is stopped by its owner; then the app quits.
+        first.unshare(&ids[1]);
+        library::set_unshared(&of(&library::list(&root), &ids[1])).unwrap();
+        for id in &ids {
+            first.stop(id);
+        }
+
+        let second = Server::default();
+        assert_eq!(resume(&root, &second), vec![ids[0].clone()]);
+        let shared = second.shared(&ids[0]).expect("shared again");
+        assert_eq!(shared.share.key, "key-one");
+        assert!(!shared.share.take_part, "as it was shared: to look at");
+        assert_eq!(shared.port, port, "on the port its link names");
+        assert!(second.shared(&ids[1]).is_none());
+        assert!(second.shared(&ids[2]).is_none());
+        for id in &ids {
+            second.stop(id);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn loading_serves_what_is_asked_for_and_notes_its_port() {

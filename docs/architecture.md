@@ -14,7 +14,7 @@ crates/
               to-dos
   agent/      chat with coding agents over ACP, approval inbox
   files/      file tree and its menu (file operations), editor, ⌘P, search, project watcher
-  preview/    viewers: rich Markdown editor, Mermaid, images, data trees, tables, notebooks,
+  preview/    viewers: Markdown, Mermaid, images, data trees, tables, notebooks,
               audio, video (the system's media framework), PDF, SQLite, spreadsheets, archives,
               fonts, hex
   changes/    Git tab, branch picker, blame data: commit, history, stashes, conflicts, review
@@ -40,6 +40,8 @@ crates/
               agents' control methods
   boards/     whiteboards, an artifact of a kind: the board's file, its page (the board and
               its tools), and the agents' control methods
+  companion/  the companion: a pixel-art character in a window of its own, over every app,
+              that shows when agents work and says when one needs the user
   webview/    the system's web view inside a window (WKWebView, WebView2): placing it, the
               keyboard, a picture or a PDF of the page
   uitest/     The Tests tab: the project's own suites (run and read back per test), and UI
@@ -72,6 +74,7 @@ app ──► workspace ──► agent, files, changes, terminal, browser, devi
  │        workspace ──► artifacts ──► control, ui
  │        workspace ──► slides ──► artifacts, webview, control, ui, theme
  │        workspace ──► boards ──► artifacts, control, ui
+ │        workspace ──► companion ──► store, ui
  ├──► mcp ──► control
  └──► agy ──► env
 ```
@@ -105,7 +108,7 @@ app ──► workspace ──► agent, files, changes, terminal, browser, devi
 
 Agents run as child processes speaking the [Agent Client Protocol](https://agentclientprotocol.com) on stdio. `ph-agent` uses the official `agent-client-protocol-schema` types for exact message shapes, with a small hand-written JSON-RPC transport (`agent/src/rpc.rs`) on GPUI's executor, so there is no second async runtime. Gemini CLI and Cline speak ACP natively (Cline with workarounds for its gaps, `ph_agent::cline`); Claude Code and Codex use their official adapters via `npx`; Antigravity (`agy`) goes through PilotHouse's own bridge, `ph-agy`, run as `pilothouse agy-acp`. See [features/chat.md](features/chat.md).
 
-A session with an agent has a second form: the agent's own CLI in a terminal, in the chat's place. The chat hands the agent's session over (`ChatThread::hand_over`), `ph_workspace::terminal_agents::launch` starts the CLI resuming it among the workspace's agent terminals (`TerminalHub::agent_terminals`), and coming back the chat takes in what the CLI's session file added (`cli_transcript::take_in`) and loads the session again. `workspace_screen/cli.rs` holds the rules that keep it one conversation. How each agent is run (its command, environment and accounts) is `ph_agent::profiles`.
+A session with an agent has a second form: the agent's own CLI in a terminal, in the chat's place. The chat hands the agent's session over (`ChatThread::hand_over`), `ph_workspace::terminal_agents::launch` starts the CLI resuming it among the workspace's agent terminals (`TerminalHub::agent_terminals`), and coming back the chat takes in what the CLI's session file added (`cli_transcript::take_in`) and loads the session again. `cli_form.rs` holds the rules that keep it one conversation, for every place that shows a chat (a workspace, Reviews, the chat beside a deck, a board or a video). How each agent is run (its command, environment and accounts) is `ph_agent::profiles`.
 
 ## Agents → PilotHouse (MCP)
 

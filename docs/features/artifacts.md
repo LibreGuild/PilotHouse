@@ -33,7 +33,7 @@ The command palette has *Show Artifacts*.
 
 | | |
 |---|---|
-| `artifact.json` | What it is: its id, name, description, first page, port, version, when it was made and changed, where it was published from, and once it was shared the key of its link and the port it is shared on. Fields a build does not know are kept |
+| `artifact.json` | What it is: its id, name, description, first page, port, version, when it was made and changed, where it was published from, and once it was shared the key of its link, the port it is shared on, whether it is shared now and whether guests only look. Fields a build does not know are kept |
 | `site/` | The published files, as they are served |
 | `data/` | What the page stored for its owner: one JSON file per key (`todos.json`). `data/shared/`: what everyone with the page open reads and writes |
 | `.versions/` | The sites earlier publishes put there, by their number (the last five) |
@@ -96,7 +96,7 @@ Shared, the dialog shows:
 - **New link**: another key; the link given before stops working, and those who came by it are let go.
 - **Stop sharing**: the address closes and the guests are let go.
 
-Sharing ends when you stop it or quit PilotHouse; nothing is shared again by itself at the next start. Shared again, an artifact has the same link as before (until *New link*), so a link a team keeps goes on working.
+**An artifact stays shared until you stop it**, also after PilotHouse was closed and started again: that it is shared, and whether guests take part, is kept in its `artifact.json` with its key and port, and what was shared is shared again at the next start (`Artifacts::resume_sharing`), on the same link. So a link a team keeps goes on working, as long as this computer has the address it had (a port another program took meanwhile gives a new link, which the dialog shows). The green mark under its name, and the dot on *Artifacts*, say which are shared. *New link* gives another key.
 
 ### What a guest gets
 
@@ -174,3 +174,7 @@ They are the `artifacts.*` control methods (`control.rs`).
 - **More kinds made from the list**: a sheet, a document. Today the list makes [slides](slides.md) and [whiteboards](whiteboard.md): the page starts with a row of cards, one for each kind that can be made there (smaller than the artifacts' cards under it; each kind draws its own picture, `NewKind::art`, from the theme's colours), and a card opens a new deck or board in a window of its own, whose page the app serves through `ph_artifacts::Kind`. What those pages share (buttons, menus, dialogs, icons, fonts) is the kit, `crates/artifacts/src/kit/`, served at `/_artifact/kit/`. Every other artifact is a web page made in a chat.
 - A picture in the list only for artifacts shown in the built-in browser (a build without it, or a publish with `open: false`, shows a placeholder).
 - A build step: publish what a browser loads as it is.
+
+## Deleting one
+
+*Delete…* moves the artifact's folder to the Trash. Windows moves no folder a program holds something in, so everything that does lets go first (`Artifacts::delete`): the window of a deck or a board closes and the agents of its own chats stop (they were started in the folder; `Host::letting_go`), the server stops serving it, and a kind's watcher of its files is dropped (`Kind::let_go`; a deck's and a board's hold a handle on the folder). The move is then tried for a couple of seconds, for what takes a moment to end. Before, a deck or a board made in this run could not be deleted until the app was started again. Renaming drops the watcher first, for the same reason.

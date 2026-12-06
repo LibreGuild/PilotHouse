@@ -1358,7 +1358,7 @@ impl Workspace {
         self.projects.iter().any(|project| project.id == id)
     }
 
-    fn shown_by_another(&self, id: ProjectId, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn shown_by_another(&self, id: ProjectId, cx: &mut Context<Self>) -> bool {
         crate::windows::shown_elsewhere(id, self.handle, cx).is_some()
     }
 
@@ -1913,23 +1913,41 @@ impl Workspace {
         crate::schedules::Automation::global(cx).update(cx, |automation, _| automation.forget(id));
         if self.active_project == Some(id) {
             self.active_project = None;
-            // Back to the Bridge, where the others are: no other workspace
-            // is the obvious one to show instead. One is ready behind it
-            // all the same (the one shown before, else the Chats space), so
-            // a new chat and the other commands have somewhere to go.
-            let behind = self
+            // The one shown before takes its place, else its neighbour in
+            // the list: removing one workspace is not leaving them all.
+            // Whoever removed it from the Bridge or Reviews stays there,
+            // with that one ready behind for a new chat and the commands.
+            let view = self.view;
+            let next = self
                 .previous_project
-                .filter(|previous| *previous != id && self.has_project(*previous))
+                .filter(|previous| {
+                    *previous != id
+                        && self.has_project(*previous)
+                        && !self.shown_by_another(*previous, cx)
+                })
                 .or_else(|| {
                     self.projects
                         .iter()
                         .map(|project| project.id)
-                        .find(|other| *other != id)
+                        .find(|other| !self.shown_by_another(*other, cx))
                 });
-            if let Some(behind) = behind {
-                self.open_project(behind, window, cx);
+            if let Some(next) = next {
+                self.open_project(next, window, cx);
             }
-            self.set_view(View::Bridge, window, cx);
+            if view != View::Workspaces || next.is_none() {
+                self.set_view(
+                    if view == View::Workspaces {
+                        View::Bridge
+                    } else {
+                        view
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+        if self.previous_project == Some(id) {
+            self.previous_project = None;
         }
         cx.notify();
     }
@@ -2602,9 +2620,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = self.active_project else {
-            return;
-        };
+        if let Some(id) = self.active_project {
+            self.ask_remove_project(id, window, cx);
+        }
+    }
+
+    /// Removes workspace `id`, whichever one is in front: nothing is opened
+    /// first, so removing another leaves the one in front where it is.
+    pub fn ask_remove_project(
+        &mut self,
+        id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Its chats go with it: said first, and asked, when it has any.
         let chats = self.sessions_of(id, cx).len();
         if chats == 0 || self.is_scratch(id, cx) {

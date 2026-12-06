@@ -187,16 +187,9 @@ fn parse_legacy(
         .filter_map(|entry| {
             let value = entry.get(value)?.as_str()?.to_string();
             Some(OptionChoice {
-                name: entry
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&value)
-                    .to_string(),
+                name: said(entry.get("name")).unwrap_or_else(|| value.clone()),
+                description: said(entry.get("description")),
                 value,
-                description: entry
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
             })
         })
         .collect();
@@ -262,15 +255,25 @@ fn parse_option(item: &Value) -> Option<AgentOption> {
     })
 }
 
+/// One choice of a list. An agent may list one it knows only by its id (a
+/// model set in the agent's own settings that is not among those it was
+/// told of: Codex's adapter lists it with no description): it is a choice
+/// like the others, named by its id where it has no name.
 fn parse_choice(entry: &Value) -> Option<OptionChoice> {
+    let value = entry.get("value")?.as_str()?.to_string();
     Some(OptionChoice {
-        value: entry.get("value")?.as_str()?.to_string(),
-        name: entry.get("name").and_then(Value::as_str)?.to_string(),
-        description: entry
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        name: said(entry.get("name")).unwrap_or_else(|| value.clone()),
+        description: said(entry.get("description")),
+        value,
     })
+}
+
+/// A text an agent sent, unless it is missing, `null` or blank.
+fn said(text: Option<&Value>) -> Option<String> {
+    text.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 fn cache_key(agent_id: &str) -> String {
@@ -285,6 +288,18 @@ fn cached_at_key(agent_id: &str) -> String {
     format!("agent.{agent_id}.options_at")
 }
 
+fn cached_from_key(agent_id: &str) -> String {
+    format!("agent.{agent_id}.options_from")
+}
+
+/// What agent `agent_id`'s options come from, as far as this build decides
+/// it: the adapter it is run through (`name@version`), `None` for an agent
+/// that speaks ACP itself. Kept with the cached options, so those another
+/// version of the adapter gave are asked for again ([`cached_from_this`]).
+fn source(agent_id: &str) -> Option<&'static str> {
+    crate::agents::find(agent_id).and_then(|spec| spec.adapter())
+}
+
 /// The options the agent offered last time (for the picker before it starts).
 pub fn cached(store: &Store, agent_id: &str) -> Vec<AgentOption> {
     store.setting(&cache_key(agent_id))
@@ -295,6 +310,15 @@ pub fn cache(store: &Store, agent_id: &str, options: &[AgentOption]) {
         tracing::warn!("caching agent options failed: {err:#}");
     }
     let _ = store.set_setting(&cached_at_key(agent_id), &Some(unix_millis()));
+    let _ = store.set_setting(&cached_from_key(agent_id), &source(agent_id));
+}
+
+/// Whether the cached options of agent `agent_id` were given by what it is
+/// run through now. Not after an update of the app that came with another
+/// version of its adapter: that one may know other models.
+pub fn cached_from_this(store: &Store, agent_id: &str) -> bool {
+    let from: Option<String> = store.setting(&cached_from_key(agent_id));
+    from.as_deref() == source(agent_id)
 }
 
 /// When [`cache`] last ran for the agent (Unix milliseconds).
@@ -333,6 +357,38 @@ pub fn with_preferences(
         }
     }
     options
+}
+
+/// The model chosen in a chat (`chosen`: the chat's own choices, by option
+/// id) when the agent does not offer it any more (`offered`: what its
+/// session says now): the option's id and the model's id. The session then
+/// stays on the model the agent started it on. `None` while the agent
+/// lists no models at all: nothing can be told from that.
+pub fn model_gone(
+    offered: &[AgentOption],
+    chosen: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    let model = offered
+        .iter()
+        .find(|option| option.category == OptionCategory::Model)?;
+    let OptionKind::Select(choices) = &model.kind else {
+        return None;
+    };
+    let value = chosen.get(&model.id)?;
+    (!choices.is_empty() && !model.offers(value)).then(|| (model.id.clone(), value.clone()))
+}
+
+impl AgentOption {
+    /// The name choice `value` goes by, when this option lists it.
+    pub fn name_of(&self, value: &str) -> Option<&str> {
+        match &self.kind {
+            OptionKind::Select(choices) => choices
+                .iter()
+                .find(|choice| choice.value == value)
+                .map(|choice| choice.name.as_str()),
+            OptionKind::Toggle => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -447,6 +503,101 @@ mod tests {
         let options = parse_session_options(&result);
         assert_eq!(options[0].category, OptionCategory::Other);
         assert_eq!(options[1].category, OptionCategory::Model);
+    }
+
+    #[test]
+    fn a_model_known_only_by_its_id_is_still_a_choice() {
+        // What Codex's adapter sends when the model set in Codex's own
+        // settings is not one its Codex knows: first, with no description.
+        let raw = json!([
+            { "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gpt-new",
+              "options": [
+                { "value": "gpt-new", "name": "New", "description": null },
+                { "value": "gpt-old", "name": "Old", "description": "The one before." },
+                { "value": "gpt-bare" },
+                { "value": "gpt-blank", "name": " ", "description": "" },
+                { "name": "No id" }
+              ] }
+        ]);
+        let options = parse_options(&raw);
+        let OptionKind::Select(choices) = &options[0].kind else {
+            panic!("a select");
+        };
+        assert_eq!(choices.len(), 4, "only the one without an id is left out");
+        assert_eq!(
+            (choices[0].name.as_str(), &choices[0].description),
+            ("New", &None)
+        );
+        assert_eq!(choices[1].description.as_deref(), Some("The one before."));
+        // No name: its id, so it shows and can be picked.
+        assert_eq!(
+            (choices[2].name.as_str(), &choices[2].description),
+            ("gpt-bare", &None)
+        );
+        assert_eq!(
+            (choices[3].name.as_str(), &choices[3].description),
+            ("gpt-blank", &None)
+        );
+        assert_eq!(options[0].current_name(), "New");
+        assert_eq!(options[0].name_of("gpt-old"), Some("Old"));
+        assert_eq!(options[0].name_of("gone"), None);
+    }
+
+    #[test]
+    fn a_chats_model_the_agent_dropped_is_told_apart() {
+        let offered = parse_options(&json!([
+            { "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+              "currentValue": "ask", "options": [ { "value": "ask", "name": "Ask" } ] },
+            { "id": "model", "name": "Model", "category": "model", "type": "select",
+              "currentValue": "b", "options": [ { "value": "b", "name": "B" }, { "value": "c", "name": "C" } ] }
+        ]));
+        let chose = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(id, value)| (id.to_string(), value.to_string()))
+                .collect()
+        };
+        // Gone: not sent to the agent (see `with_preferences`), and said.
+        assert_eq!(
+            model_gone(&offered, &chose(&[("model", "a")])),
+            Some(("model".to_string(), "a".to_string()))
+        );
+        assert_eq!(
+            with_preferences(offered.clone(), &chose(&[("model", "a")]))[1].current,
+            "b"
+        );
+        // Still offered, nothing chosen, or a mode that is gone: not this.
+        assert_eq!(model_gone(&offered, &chose(&[("model", "c")])), None);
+        assert_eq!(model_gone(&offered, &chose(&[])), None);
+        assert_eq!(model_gone(&offered, &chose(&[("mode", "plan")])), None);
+        // An agent that lists no models (yet) has not dropped one.
+        let none = parse_options(&json!([
+            { "id": "model", "name": "Model", "category": "model", "type": "select",
+              "currentValue": "", "options": [] }
+        ]));
+        assert_eq!(model_gone(&none, &chose(&[("model", "a")])), None);
+    }
+
+    #[test]
+    fn options_another_adapter_gave_are_not_this_ones() {
+        let store = Store::open_in_memory().unwrap();
+        // Never cached, or cached by a build that kept no note of it: an
+        // agent run through an adapter is asked again, one that speaks ACP
+        // itself has nothing that could have changed.
+        assert!(!cached_from_this(&store, "codex"));
+        assert!(cached_from_this(&store, "gemini"));
+        cache(&store, "codex", &[]);
+        cache(&store, "gemini", &[]);
+        assert!(cached_from_this(&store, "codex"));
+        assert!(cached_from_this(&store, "gemini"));
+        // The app was updated, and with it the adapter.
+        store
+            .set_setting(
+                &cached_from_key("codex"),
+                &Some("@agentclientprotocol/codex-acp@2.2.2"),
+            )
+            .unwrap();
+        assert!(!cached_from_this(&store, "codex"));
     }
 
     #[test]

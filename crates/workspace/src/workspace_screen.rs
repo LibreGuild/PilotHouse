@@ -49,7 +49,6 @@ use crate::app_state::AppState;
 use crate::context_panel::ContextTab;
 use crate::detect::{Stack, detect};
 
-pub(crate) mod cli;
 pub(crate) mod explain;
 mod layout;
 mod panels;
@@ -121,6 +120,14 @@ pub struct WorkspaceScreen {
     tabs_front: std::cell::Cell<Option<(SessionId, usize)>>,
     /// The chats whose tab was closed (see `tabs`).
     closed_tabs: std::collections::HashSet<SessionId>,
+    /// The other tools opened in the result pane (run configurations,
+    /// tests, pull requests…), in the order they were opened: each keeps
+    /// its name over the pane until it is closed. Whoever opened one came
+    /// for something, and it was gone as soon as another name was pressed.
+    kept_tools: Vec<ContextTab>,
+    /// The names over the result pane that were closed: under *More*
+    /// until opened again.
+    hidden_tabs: Vec<ResultTab>,
     /// Shared with the sidebar, which lists them on each draw.
     sessions: std::rc::Rc<[Session]>,
     active_session: Option<SessionId>,
@@ -140,6 +147,8 @@ pub struct WorkspaceScreen {
     /// The folder the Git and PRs tabs and the status bar's branch are for
     /// (an index into the workspace's roots).
     git_folder: usize,
+    /// The folders that hold a repository (see `first_repo_folder`).
+    repo_folders: Vec<usize>,
     /// Each folder's repository model, Git tab, PRs tab and branch picker,
     /// created when first needed.
     repos: HashMap<usize, Entity<Repo>>,
@@ -179,13 +188,9 @@ pub struct WorkspaceScreen {
     signals: crate::signals::Signals,
     _signals: gpui_kit::Task<()>,
     _subscriptions: Vec<Subscription>,
-    /// The views of the agent CLIs the chat shows (see `cli`).
-    cli_views: cli::CliViews,
-    /// The chat on its way to its agent's CLI (its side is letting go of
-    /// the conversation): asking again meanwhile starts nothing more.
-    cli_opening: Option<SessionId>,
-    /// Watches the workspace's agent terminals, once one was started.
-    _cli_watch: Option<Subscription>,
+    /// The other form of the chat's sessions, their agent's CLI, in a
+    /// build with terminals (see `cli_form`).
+    cli: Option<Entity<crate::cli_form::CliForm>>,
     /// Each shown agent transcript's "Continue in a chat", by terminal.
     pub(crate) transcript_subscriptions: HashMap<gpui_kit::EntityId, Subscription>,
 }
@@ -209,18 +214,8 @@ impl WorkspaceScreen {
 
         let store = store.clone();
         let screen = cx.weak_entity();
-        let cli_views = cli::CliViews::default();
         let chat = cx.new(|cx| {
             let mut chat = ChatPanel::new(store.clone(), project.clone(), window, cx);
-            // Its sessions have their other form here: the agent's CLI.
-            if ph_brand::enabled(ph_brand::Feature::Terminal) {
-                chat.set_cli_view(Self::cli_view(
-                    project.id,
-                    screen.clone(),
-                    cli_views.clone(),
-                    window.window_handle(),
-                ));
-            }
             // Past chats says which are marked done, as the Bridge has it.
             let marks = screen.clone();
             chat.set_chat_marks(std::rc::Rc::new(move |id, cx| {
@@ -238,6 +233,38 @@ impl WorkspaceScreen {
                 .and_then(|id| sessions.iter().find(|session| session.id == id).cloned());
             chat.set_session(session, cx);
             chat
+        });
+        // Its sessions have their other form here: the agent's CLI.
+        let cli =
+            crate::cli_form::CliForm::attach(&chat, project.id, project.path.clone(), window, cx);
+        let cli_subscription = cli.as_ref().map(|cli| {
+            use crate::cli_form::CliFormEvent;
+            cx.subscribe_in(
+                cli,
+                window,
+                |this, _, event: &CliFormEvent, window, cx| match event {
+                    CliFormEvent::Shown(id) => {
+                        this.sessions = AppState::store(cx)
+                            .sessions(this.project.id)
+                            .unwrap_or_default()
+                            .into();
+                        this.active_session = Some(*id);
+                        this.save_layout(cx);
+                        cx.emit(WorkspaceScreenEvent::SessionsChanged);
+                        cx.notify();
+                    }
+                    CliFormEvent::Changed => {
+                        cx.emit(WorkspaceScreenEvent::SessionsChanged);
+                        cx.notify();
+                    }
+                    CliFormEvent::OpenLink { link, cwd } => {
+                        this.open_link(link, Some(cwd), window, cx)
+                    }
+                    CliFormEvent::ShowTerminal(terminal) => {
+                        this.show_terminal(terminal, window, cx)
+                    }
+                },
+            )
         });
         let chat_subscription = cx.subscribe_in(
             &chat,
@@ -264,14 +291,14 @@ impl WorkspaceScreen {
                     }
                 }
                 ChatPanelEvent::WantPulls => this.feed_pulls(window, cx),
-                ChatPanelEvent::ShowAs(form) => this.show_as(*form, window, cx),
-                ChatPanelEvent::TypeInCli(text) => this.type_in_cli(text, window, cx),
                 ChatPanelEvent::ChatAction(session, action) => {
                     this.chat_action(session, *action, window, cx)
                 }
-                ChatPanelEvent::StartCli { agent, account } => {
-                    this.start_new_cli(agent, account, window, cx)
-                }
+                // The panel's switch and what is sent while a CLI shows
+                // are its CLI form's (`cli_form`).
+                ChatPanelEvent::ShowAs(_)
+                | ChatPanelEvent::TypeInCli(_)
+                | ChatPanelEvent::StartCli { .. } => {}
                 ChatPanelEvent::PickOutsideSession(agent) => {
                     let cwd = this.project.path.clone();
                     this.pick_agent_session(agent, cwd, window, cx)
@@ -373,10 +400,19 @@ impl WorkspaceScreen {
         // Its chats are on the Bridge, so the chat always offers its own.
         chat.update(cx, |chat, cx| chat.set_history_menu(true, cx));
         let closed_tabs = saved.closed_tabs.iter().copied().collect();
+        let kept_tools: Vec<ContextTab> = saved
+            .result_tabs
+            .iter()
+            .filter_map(|key| ContextTab::from_key(key))
+            .filter(|tool| matches!(ResultTab::of(*tool), ResultTab::Other(_)))
+            .collect();
+        let hidden_tabs: Vec<ResultTab> = saved
+            .hidden_tabs
+            .iter()
+            .filter_map(|key| ResultTab::fixed_from_key(key))
+            .collect();
         let mut space = Self {
-            cli_views,
-            _cli_watch: None,
-            cli_opening: None,
+            cli,
             layout,
             shown: HashSet::new(),
             _save_split: None,
@@ -384,6 +420,7 @@ impl WorkspaceScreen {
             away: None,
             traits: None,
             git_folder: 0,
+            repo_folders: Vec::new(),
             repos: HashMap::new(),
             branch_pickers: HashMap::new(),
             saved,
@@ -392,6 +429,8 @@ impl WorkspaceScreen {
             tabs_scroll: gpui_kit::ScrollHandle::new(),
             tabs_front: std::cell::Cell::new(None),
             closed_tabs,
+            kept_tools,
+            hidden_tabs,
             sessions: sessions.into(),
             active_session,
             chat,
@@ -429,16 +468,25 @@ impl WorkspaceScreen {
                 }),
                 // A review's round may end in a chat elsewhere: the PRs
                 // tool shows its findings at once.
-                cx.subscribe(
+                cx.subscribe_in(
                     &rounds,
-                    |this, _, _: &ph_agent::review_rounds::RoundRecorded, cx| {
+                    window,
+                    |this, _, recorded: &ph_agent::review_rounds::RoundRecorded, window, cx| {
                         for panel in this.pulls.values() {
                             panel.update(cx, |panel, cx| panel.review_changed(cx));
+                        }
+                        // A review of this workspace's own changes: what it
+                        // found waits in the Git tab, wherever it was run
+                        // (a chat, or the agent's CLI, which has no card
+                        // to open it from).
+                        if this.is_own_review(recorded.review_id, cx) {
+                            this.take_review_findings(recorded.review_id, window, cx);
                         }
                     },
                 ),
             ],
         };
+        space._subscriptions.extend(cli_subscription);
         space.git_folder = space.first_repo_folder();
         space.shown = space.layout.panes();
         if space.layout.result_open {
@@ -686,7 +734,49 @@ impl WorkspaceScreen {
     fn show_tool(&mut self, tool: ContextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_panel(tool, window, cx);
         self.layout.show_tool(tool);
+        self.keep_tab(self.layout.tab());
         self.layout_changed(cx);
+    }
+
+    /// The name in front keeps its place over the result pane: a tool
+    /// opened from *More* stays there until it is closed, and a name that
+    /// was closed is back.
+    fn keep_tab(&mut self, tab: ResultTab) {
+        self.hidden_tabs.retain(|hidden| *hidden != tab);
+        if let ResultTab::Other(tool) = tab
+            && !self.kept_tools.contains(&tool)
+        {
+            self.kept_tools.push(tool);
+        }
+    }
+
+    /// Closes a name over the result pane (the cross on it): it goes under
+    /// *More*. The one in front gives the pane to the name beside it; the
+    /// last one stays.
+    pub(super) fn close_result_tab(
+        &mut self,
+        tab: ResultTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (names, _) = self.result_names(cx);
+        let Some(at) = names.iter().position(|name| *name == tab) else {
+            return;
+        };
+        if names.len() < 2 {
+            return;
+        }
+        match tab {
+            ResultTab::Other(tool) => self.kept_tools.retain(|kept| *kept != tool),
+            fixed => self.hidden_tabs.push(fixed),
+        }
+        if self.layout.tab() == tab {
+            let beside = names[if at > 0 { at - 1 } else { 1 }];
+            // (Showing it keeps it; the one closed is not kept again.)
+            self.show_result_tab(beside, window, cx);
+        } else {
+            self.layout_changed(cx);
+        }
     }
 
     /// A name over the result pane was pressed.
@@ -707,6 +797,7 @@ impl WorkspaceScreen {
             }
         }
         self.layout.show_tab(tab);
+        self.keep_tab(self.layout.tab());
         self.ensure_panel(self.layout.tool, window, cx);
         self.layout_changed(cx);
     }
@@ -1032,14 +1123,52 @@ impl WorkspaceScreen {
 
     /// The first folder with a Git repository (the primary one when none
     /// has).
-    fn first_repo_folder(&self) -> usize {
-        self.project
+    /// Looks for which folders hold a repository, and says the first: the
+    /// one Git shows until another is chosen.
+    fn first_repo_folder(&mut self) -> usize {
+        self.repo_folders = self
+            .project
             .roots()
             .iter()
             .enumerate()
             .skip(usize::from(self.project.empty))
-            .find(|(_, root)| ph_git::is_repository(root))
-            .map_or(0, |(ix, _)| ix)
+            .filter(|(_, root)| ph_git::is_repository(root))
+            .map(|(ix, _)| ix)
+            .collect();
+        self.repo_folders.first().copied().unwrap_or(0)
+    }
+
+    /// The folders with a repository, by place and name, when there is
+    /// more than one to choose from (as found when the folders were last
+    /// read: nothing here looks at the disk).
+    pub fn git_folders(&self) -> Vec<(usize, String)> {
+        if self.repo_folders.len() < 2 {
+            return Vec::new();
+        }
+        let roots = self.roots();
+        self.repo_folders
+            .iter()
+            .filter_map(|ix| Some((*ix, roots.list().get(*ix)?.name.clone())))
+            .collect()
+    }
+
+    /// The session in front goes on in its other form (see `cli_form`).
+    pub(crate) fn show_as(
+        &mut self,
+        form: ph_agent::Form,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cli) = &self.cli {
+            cli.update(cx, |cli, cx| cli.show_as(form, window, cx));
+        }
+    }
+
+    /// Closes the CLI of `session` (its program ends).
+    pub(crate) fn close_cli(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        if let Some(cli) = &self.cli {
+            cli.update(cx, |cli, cx| cli.close_cli(session, cx));
+        }
     }
 
     /// Which folder the Git and PRs tabs show.
@@ -1080,6 +1209,9 @@ impl WorkspaceScreen {
         self.terminal = None;
         self.git_folder = self.first_repo_folder();
         self.saved.open_files = open_files;
+        if let Some(cli) = &self.cli {
+            cli.update(cx, |cli, _| cli.set_folder(project.path.clone()));
+        }
         self.chat
             .update(cx, |chat, cx| chat.set_project(project, cx));
         self.repo(window, cx);
@@ -1343,29 +1475,73 @@ impl WorkspaceScreen {
             crate::review::prepare_self(&store, project_id, &root, &template, agent.name)
         });
         let chat = self.chat.clone();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            _ = chat.update_in(cx, |chat, window, cx| match result {
-                Ok(prepared) => chat.start_review_turn(
-                    Some(prepared.review_id),
-                    Some(ph_agent::ReviewTurn::Round),
-                    Some(agent),
-                    prepared.worktree,
-                    prepared.title,
-                    prepared.display,
-                    prepared.prompt,
-                    window,
-                    cx,
-                ),
-                Err(err) => chat.set_failed(format!("Could not start the review: {err:#}"), cx),
+            _ = this.update_in(cx, |this, window, cx| {
+                // With the chat showing a CLI, the review is asked for and
+                // answered there; what it finds is read from what the agent
+                // says in it, and lands in the Git tab all the same.
+                let cli = this.cli.clone().filter(|cli| cli.read(cx).takes(agent, cx));
+                match (result, cli) {
+                    (Ok(prepared), Some(cli)) => {
+                        let asked = cli.update(cx, |cli, cx| {
+                            cli.ask(
+                                agent,
+                                prepared.worktree,
+                                &prepared.title,
+                                prepared.prompt,
+                                cx,
+                            )
+                        });
+                        let bound = asked.and_then(|session| {
+                            AppState::store(cx)
+                                .set_pr_review_session(prepared.review_id, session.id)
+                        });
+                        chat.update(cx, |chat, cx| match bound {
+                            Ok(()) => chat.set_busy(None, cx),
+                            Err(err) => {
+                                chat.set_failed(format!("Could not start the review: {err:#}"), cx)
+                            }
+                        });
+                    }
+                    (Ok(prepared), None) => chat.update(cx, |chat, cx| {
+                        chat.start_review_turn(
+                            Some(prepared.review_id),
+                            Some(ph_agent::ReviewTurn::Round),
+                            Some(agent),
+                            prepared.worktree,
+                            prepared.title,
+                            prepared.display,
+                            prepared.prompt,
+                            window,
+                            cx,
+                        )
+                    }),
+                    (Err(err), _) => chat.update(cx, |chat, cx| {
+                        chat.set_failed(format!("Could not start the review: {err:#}"), cx)
+                    }),
+                }
             });
         })
         .detach();
     }
 
-    /// Puts review `review_id`'s open findings on the changed lines in the
-    /// Git tab, as notes to fix with the agent.
+    /// Shows what review `review_id` of the workspace's changes found, in
+    /// the Git tab.
     fn show_review_notes(&mut self, review_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_review_findings(review_id, window, cx);
+        self.show_tab(ContextTab::Changes, window, cx);
+    }
+
+    /// Gives review `review_id`'s open findings to the Git tab: listed in
+    /// full under *Findings*, and each a note on its changed line, to fix
+    /// with the agent.
+    fn take_review_findings(
+        &mut self,
+        review_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let store = AppState::store(cx).clone();
         let findings = store.pr_findings(review_id).unwrap_or_default();
         let notes = findings
@@ -1390,9 +1566,26 @@ impl WorkspaceScreen {
                 removed: false,
             })
             .collect();
+        // Each in full, for the Git tab's Findings: what goes wrong, why it
+        // matters, and the fix with its code.
+        let read = findings
+            .iter()
+            .filter(|f| f.status == "open")
+            .map(|f| ph_changes::notes::ReviewFinding {
+                label: f.label.clone(),
+                severity: f.severity.clone(),
+                title: f.title.trim().to_string(),
+                path: f.path.clone(),
+                line: f.line.map(|line| line as u32),
+                body: f.body.trim().to_string(),
+                fix: match (f.suggestion.trim(), f.suggested_code.trim_end()) {
+                    (words, "") => words.to_string(),
+                    (words, code) => format!("{words}\n\n```\n{code}\n```"),
+                },
+            })
+            .collect();
         let changes = self.changes(window, cx);
-        changes.update(cx, |changes, cx| changes.set_review_notes(notes, cx));
-        self.show_tab(ContextTab::Changes, window, cx);
+        changes.update(cx, |changes, cx| changes.set_review(notes, read, cx));
     }
 
     /// Starts a new chat named `title` that shows `display` and asks
@@ -1485,6 +1678,16 @@ impl WorkspaceScreen {
                 closed.sort_unstable();
                 closed
             },
+            result_tabs: self
+                .kept_tools
+                .iter()
+                .map(|tool| tool.key().to_string())
+                .collect(),
+            hidden_tabs: self
+                .hidden_tabs
+                .iter()
+                .map(|tab| tab.key().to_string())
+                .collect(),
         };
         if let Err(err) = AppState::store(cx).save_project_ui_state(self.project.id, &self.saved) {
             tracing::warn!(

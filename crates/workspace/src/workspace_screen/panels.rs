@@ -818,7 +818,7 @@ impl WorkspaceScreen {
         cx: &mut Context<Self>,
     ) {
         // A chat's CLI shows in its chat, not among the Terminal tab's.
-        if let Some(session) = super::cli::chat_of(self.project.id, terminal, cx) {
+        if let Some(session) = crate::cli_form::chat_of(self.project.id, terminal, cx) {
             self.select_session(session, cx);
             return;
         }

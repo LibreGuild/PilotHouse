@@ -44,9 +44,8 @@ pub fn markdown_view(
     ph_ui::rich_copy::on(div().w_full().child(view))
 }
 
-/// [`markdown_view`]'s text alone, copying what it shows: for the formatted
-/// editor, which makes its own copies (`rich/copy.rs`).
-pub(crate) fn markdown_text(
+/// [`markdown_view`]'s text, before what copying it gives is set.
+fn markdown_text(
     id: impl Into<gpui_kit::ElementId>,
     text: SharedString,
     path: &Path,
@@ -89,7 +88,7 @@ pub(crate) fn markdown_text(
         .markdown_block_renderer("mermaid", move |node, _, cx| {
             let drawn = mermaid::cached(node.as_text(), dark);
             if drawn.is_none() {
-                mermaid::draw_soon(node.as_text().to_string(), dark, false, cx);
+                mermaid::draw_soon(node.as_text().to_string(), dark, cx);
             }
             let theme = cx.theme();
             match &drawn {
@@ -332,7 +331,7 @@ pub(crate) fn percent_decode(text: &str) -> String {
 /// and nesting), and a piece using `[text][label]` links or `[^note]`s
 /// gets the definitions it uses.
 fn chunks(text: &str) -> Vec<String> {
-    use crate::rich::blocks::{Document, Kind};
+    use crate::blocks::{Document, Kind};
     // Nested too deeply to parse: one piece, as it is shown (plain, and
     // only its start, so that a frame does not read megabytes).
     if let std::borrow::Cow::Owned(plain) = ph_ui::markdown::guarded(text) {
@@ -359,9 +358,9 @@ fn chunks(text: &str) -> Vec<String> {
         match chunks.last_mut() {
             Some(chunk) if this != 0 && this == last_family => {
                 chunk.push_str(&gap);
-                chunk.push_str(&block.source());
+                chunk.push_str(&block.source);
             }
-            _ => chunks.push(block.source()),
+            _ => chunks.push(block.source.clone()),
         }
         last_family = this;
         gap = block.gap.clone();

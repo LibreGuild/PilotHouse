@@ -256,6 +256,9 @@ pub struct ChatThread {
     review_id: Option<i64>,
     /// What the turn under way is for (see [`ReviewTurn`]).
     review_turn: Option<ReviewTurn>,
+    /// A round's reply came without its findings and the chat said so: it
+    /// is not said again for every reply until they come.
+    round_awaited: bool,
     /// A lane of a parallel run: the agent works in its own worktree
     /// (`project.path`), remembered with the session.
     parallel: bool,
@@ -356,6 +359,7 @@ impl ChatThread {
             scroller,
             review_id: None,
             review_turn: None,
+            round_awaited: false,
             parallel: false,
             in_folder: false,
             reads_this_turn: false,
@@ -767,18 +771,28 @@ impl ChatThread {
             _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Some(_)) => {
+                        this.round_awaited = false;
                         let entry = Entry::review(review_id, cx);
                         this.watch_card(&entry, cx);
                         this.push(entry, cx);
                         crate::review_rounds::ReviewRounds::recorded(review_id, cx);
                     }
-                    Ok(None) => this.push(
-                        Entry::Notice {
-                            text: "No findings block in that reply. Ask the agent to finish with the pilothouse-review block to see the findings here.".into(),
-                            is_error: false,
-                        },
-                        cx,
-                    ),
+                    Ok(None) => {
+                        // Not the review yet: something was said in between
+                        // (a question, a nudge), and the agent answered
+                        // that. The round stays open, and the reply that
+                        // does end with the block is read as its findings.
+                        this.review_turn = Some(ReviewTurn::Round);
+                        if !std::mem::replace(&mut this.round_awaited, true) {
+                            this.push(
+                                Entry::Notice {
+                                    text: "No findings block in that reply yet. The findings are read from the first reply that ends with the pilothouse-review block: go on, or ask the agent to finish with it.".into(),
+                                    is_error: false,
+                                },
+                                cx,
+                            );
+                        }
+                    }
                     Err(err) => this.push(
                         Entry::Notice {
                             text: format!("Could not save the review: {err:#}"),
@@ -819,13 +833,16 @@ impl ChatThread {
         {
             project.path = cwd;
         }
-        let review_id = store
-            .pr_review_for_session(session.id)
-            .ok()
-            .flatten()
-            .map(|review| review.id);
+        let review = store.pr_review_for_session(session.id).ok().flatten();
         let mut thread = Self::draft(store, project, agent, cx);
-        thread.review_id = review_id;
+        thread.review_id = review.as_ref().map(|review| review.id);
+        // A round whose findings never came (the app was closed meanwhile,
+        // or the agent was asked something else first) is still open: the
+        // reply that brings them is read, whenever it comes.
+        if review.is_some_and(|review| review.round > 0 && !review.finished) {
+            thread.review_turn = Some(ReviewTurn::Round);
+            thread.round_awaited = true;
+        }
         for entry in &entries {
             thread.watch_card(entry, cx);
         }
@@ -2505,8 +2522,27 @@ impl ChatThread {
                 }
                 this.accepts_images = ready.images && !agent.quirks.text_prompts;
                 if !offered.is_empty() {
+                    let gone = this.forget_model_gone(&offered);
                     options::cache(&this.store, agent.id, &offered);
                     this.options = options::with_preferences(offered, &prefs);
+                    if let Some(gone) = gone {
+                        let now = this
+                            .options
+                            .iter()
+                            .find(|option| option.category == options::OptionCategory::Model)
+                            .map(AgentOption::current_name)
+                            .unwrap_or_default();
+                        this.push(
+                            Entry::Notice {
+                                text: format!(
+                                    "{} no longer offers {gone}, the model chosen for this chat. It goes on with {now}.",
+                                    agent.name
+                                ),
+                                is_error: false,
+                            },
+                            cx,
+                        );
+                    }
                 }
                 if let Some(session) = &mut this.session {
                     session.acp_session_id = Some(id.clone());
@@ -2574,6 +2610,29 @@ impl ChatThread {
                 cx,
             );
         }
+    }
+
+    /// The model chosen in this chat, by the name it went by, when the
+    /// agent's session does not offer it any more (`offered`). It was not
+    /// asked for (see `ensure_session`), so the session is on the model the
+    /// agent started it on; the choice is let go of, so this is found, and
+    /// said, once.
+    fn forget_model_gone(&mut self, offered: &[AgentOption]) -> Option<String> {
+        let session = self.session.as_mut()?;
+        let (option_id, value) = options::model_gone(offered, &session.options)?;
+        session.options.remove(&option_id);
+        if let Err(err) = self.store.set_session_options(session.id, &session.options) {
+            tracing::warn!("letting go of a chat's model: {err:#}");
+        }
+        // The name it had in the list the chat showed until now.
+        let name = self
+            .options
+            .iter()
+            .find(|option| option.id == option_id)
+            .and_then(|option| option.name_of(&value))
+            .unwrap_or(&value)
+            .to_string();
+        Some(name)
     }
 
     fn update_options(&mut self, raw: Option<&Value>, cx: &mut Context<Self>) {
@@ -3156,7 +3215,7 @@ pub fn own_tools_command(
 /// Whether `agent`'s prompt reply counts that turn's tokens alone, as the
 /// protocol describes it, rather than a running total. Read in their
 /// sources: claude-agent-acp 0.95.0 (pinned in `agents.rs`) sets its tally to
-/// zero when a turn starts, codex-acp 2.2.2 (pinned) reports the prompt's
+/// zero when a turn starts, codex-acp 2.13.0 (pinned) reports the prompt's
 /// total less the one it started from, Gemini CLI 0.70.0 counts in the
 /// prompt's own variables. Check again when a pin changes; an agent not
 /// read yet is taken as a running total, which can count too little but
@@ -3273,7 +3332,8 @@ mod session_tests {
 
     /// A fake agent with these `capabilities` (JSON, quotes escaped for the
     /// shell) that treats some methods its own way: `cases` are lines of
-    /// the script's `case "$method"`, tried before answering `{}`.
+    /// the script's `case "$method"`, tried before starting a session
+    /// (`session/new`) and before answering `{}`.
     fn fake_agent_that(dir: &Path, capabilities: &str, cases: &str) -> &'static AgentSpec {
         let log = dir.join("methods.log");
         let script = format!(
@@ -3284,8 +3344,8 @@ while IFS= read -r line; do
   echo "$method" >> '{log}'
   case "$method" in
     initialize) echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{capabilities}}}}}" ;;
-    session/new) n=$((n+1)); echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"fake-$n\"}}}}" ;;
     {cases}
+    session/new) n=$((n+1)); echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"fake-$n\"}}}}" ;;
     *) [ -n "$id" ] && echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}" ;;
   esac
 done"#,
@@ -3731,6 +3791,98 @@ done"#,
             )
         });
         drop(connection);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model the agent has dropped since it was chosen is never asked
+    /// for: the chat goes on with the model the agent starts it on, and
+    /// says so once.
+    #[gpui_kit::test]
+    fn a_chat_whose_model_is_gone_goes_on_with_the_agents_own(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = temp_dir("model-gone");
+        // Its second model has no description, as one an agent knows only
+        // by its id.
+        let spec = fake_agent_that(
+            &dir,
+            "{}",
+            r#"session/new) n=$((n+1)); echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"fake-$n\",\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"new\",\"options\":[{\"value\":\"new\",\"name\":\"New\",\"description\":\"The one of today.\"},{\"value\":\"bare\",\"name\":\"Bare\",\"description\":null}]}]}}" ;;"#,
+        );
+        let store = Store::open_in_memory().unwrap();
+        let place = store.add_project(&dir).unwrap();
+        let session = store.create_session(place.id, "Tides", "claude").unwrap();
+        // Chosen in this chat, and for new chats, when the agent had them.
+        let own = std::collections::HashMap::from([("model".to_string(), "old".to_string())]);
+        store.set_session_options(session.id, &own).unwrap();
+        options::remember(&store, "fake", "model", "older");
+        let stored = |store: &Store| store.session(session.id).unwrap().unwrap();
+        let here = ThreadProject {
+            id: place.id,
+            ..project(&dir)
+        };
+        let open = |cx: &mut TestAppContext| {
+            let (store, here, session) = (store.clone(), here.clone(), stored(&store));
+            let connection = cx.new(|cx| AgentConnection::start(spec, dir.to_path_buf(), cx));
+            let thread = cx.new(|cx| {
+                let mut thread = ChatThread::open(store, here, session, cx);
+                thread.agent = spec;
+                thread
+            });
+            thread.update(cx, |thread, cx| thread.warm_up(connection.clone(), cx));
+            wait_until(cx, "a session to start", |cx| {
+                thread.read_with(cx, |thread, _| thread.acp_session_id.is_some())
+            });
+            (thread, connection)
+        };
+        let (thread, connection) = open(cx);
+        thread.read_with(cx, |thread, _| {
+            let model = &thread.options()[0];
+            assert_eq!(model.current, "new", "the agent's own, not one it dropped");
+            assert_eq!(model.name_of("bare"), Some("Bare"));
+            let (text, is_error) = last_notice(thread).unwrap();
+            assert_eq!(
+                text,
+                "Fake agent no longer offers old, the model chosen for this chat. It goes on with New."
+            );
+            assert!(!is_error);
+        });
+        assert!(
+            !methods(&dir)
+                .iter()
+                .any(|m| m == "session/set_config_option"),
+            "no model the agent does not offer is asked for: {:?}",
+            methods(&dir)
+        );
+        // Let go of, so it is said once; what new chats start in is kept
+        // (another provider of the agent may offer it).
+        assert!(!stored(&store).options.contains_key("model"));
+        assert_eq!(
+            options::preferences(&store, "fake")
+                .get("model")
+                .map(String::as_str),
+            Some("older")
+        );
+        drop((thread, connection));
+        let (again, connection) = open(cx);
+        again.read_with(cx, |again, _| {
+            assert_eq!(again.options()[0].current, "new");
+            let said_again = again.entries.iter().any(|entry| {
+                matches!(entry, Entry::Notice { text, .. } if text.contains("no longer offers"))
+            });
+            assert!(!said_again, "said once");
+        });
+        // A model it does offer is asked for as before.
+        again.update(cx, |again, cx| again.set_option("model", "bare", cx));
+        wait_until(cx, "the model to be asked for", |_| {
+            methods(&dir)
+                .iter()
+                .any(|m| m == "session/set_config_option")
+        });
+        assert_eq!(
+            stored(&store).options.get("model").map(String::as_str),
+            Some("bare")
+        );
+        drop((again, connection));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

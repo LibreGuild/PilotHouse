@@ -7,12 +7,16 @@
 //!   ([`crate::scrcpy`]) streams H.264 video from the phone's hardware
 //!   encoder, sent only when the screen changes and decoded here by the
 //!   system (see [`crate::h264`]), and takes touches, keys and text as they
-//!   come, as Android Studio's mirroring does. A phone it will not start on
-//!   is recorded with `screenrecord` instead (the same video; gestures are
-//!   then sent on release as `input tap`/`swipe` through one long-lived
-//!   `adb shell`, [`InputShell`], scrolling gathered into a swipe at a
-//!   time). A phone that streams no video at all is shown in snapshots
-//!   (`screencap`, a few a second), which leaves it usable.
+//!   come, as Android Studio's mirroring does. A device whose encoder
+//!   fails or stays silent is asked for less, then for Android's software
+//!   encoder ([`scrcpy::VideoOptions::ladder`]): the encoders of wall
+//!   panels and TV boxes are not those of phones. A device the server
+//!   will not start on at all is recorded with `screenrecord` instead (the
+//!   same video; gestures are then sent on release as `input tap`/`swipe`
+//!   through one long-lived `adb shell`, [`InputShell`], scrolling
+//!   gathered into a swipe at a time). A device that streams no video at
+//!   all is shown in snapshots (`screencap`, with rests that leave it
+//!   usable).
 //! - Where this computer has no H.264 decoder (Linux), `screenrecord`
 //!   streams raw frames. That costs the phone far more: it reads every
 //!   frame back from its GPU, and scrolling on it stutters meanwhile.
@@ -84,13 +88,18 @@ impl StreamQuality {
             .unwrap_or_default()
     }
 
-    /// The largest video (portrait), or none for the display's own size.
-    fn video_fit(self) -> Option<(u32, u32)> {
+    /// The largest video (portrait), or none for the display's own size:
+    /// which a display larger than any pane (a 4K panel) is not streamed
+    /// at. Its encoder, where it can do that at all, and this computer
+    /// would work on four times the pixels shown.
+    fn video_fit(self, display: Option<(u32, u32)>) -> Option<(u32, u32)> {
         match self {
             Self::Low => Some((480, 854)),
             Self::Medium => Some(VIDEO_SIZE),
             Self::High => Some((1080, 1920)),
-            Self::Full => None,
+            Self::Full => display
+                .is_some_and(|(width, height)| u64::from(width) * u64::from(height) > HUGE_DISPLAY)
+                .then_some(HUGE_FIT),
         }
     }
 
@@ -106,11 +115,16 @@ impl StreamQuality {
     }
 
     /// What is asked of scrcpy's server.
-    fn video_options(self, wireless: bool) -> scrcpy::VideoOptions {
+    fn video_options(self, wireless: bool, display: Option<(u32, u32)>) -> scrcpy::VideoOptions {
+        let max_size = self.video_fit(display).map_or(0, |(_, long)| long);
         scrcpy::VideoOptions {
-            max_size: self.video_fit().map_or(0, |(_, long)| long),
+            max_size,
             bit_rate: self.bit_rate(wireless),
             max_fps: MAX_FPS,
+            // The display's own size is left as it is: a pixel of it is a
+            // pixel of the video.
+            alignment: if max_size == 0 { 1 } else { VIDEO_ALIGNMENT },
+            encoder: None,
         }
     }
 
@@ -126,12 +140,32 @@ impl StreamQuality {
 /// Pictures a second asked of the phone at most: what the pane draws
 /// twice over, and half of what a 120 Hz screen would have encoded.
 const MAX_FPS: u32 = 60;
+/// What the sides of a scaled video are multiples of, at least: what
+/// scrcpy always asked for until its server took the encoder's word for
+/// it, and Android Studio asks for. Some encoders (of TV chips) say they
+/// take any even size and garble those that are not.
+const VIDEO_ALIGNMENT: u32 = 8;
+/// A display with more pixels than this is not streamed at its own size
+/// (a 4K panel has 8.3 million; the largest phones, 1440 by 3200, 4.6).
+const HUGE_DISPLAY: u64 = 7_000_000;
+/// The largest video of such a display (portrait): 1440p.
+const HUGE_FIT: (u32, u32) = (1440, 2560);
+/// How long scrcpy's server is given for its first picture before less is
+/// asked of the device: it sends one as soon as its encoder runs, also of
+/// a still screen, within a second on a phone.
+const FIRST_PICTURE: Duration = Duration::from_secs(10);
+/// How often at most the video is started again for a decoder that lost
+/// its place.
+const VIDEO_RESTARTS: Duration = Duration::from_secs(2);
 /// Wheel movement (frame pixels) that is one notch of a mouse wheel to
 /// Android.
 const SCROLL_NOTCH: f32 = 40.0;
 /// How often a phone that streams no video is asked for a snapshot: often
 /// enough to follow what one does on it, seldom enough to leave it usable.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
+/// The longest a device is left alone between snapshots (see
+/// [`snapshot_rest`]).
+const SNAPSHOT_REST_MOST: Duration = Duration::from_secs(4);
 /// How long the stream must pause before the bytes held are taken as a
 /// whole picture: the phone writes each picture at once.
 const PICTURE_GAP: Duration = Duration::from_millis(10);
@@ -220,6 +254,9 @@ pub struct DeviceScreen {
     live: Arc<Mutex<Option<Live>>>,
     /// How the screen streams now (a [`StreamMode`]).
     mode: Arc<std::sync::atomic::AtomicU8>,
+    /// Why the screen does not come as video from scrcpy's server, in the
+    /// device's own words where it said any.
+    why: Arc<Mutex<Option<String>>>,
     shell: Option<InputShell>,
     press: Option<Press>,
     _stream: Option<Task<()>>,
@@ -277,6 +314,7 @@ impl DeviceScreen {
             recorder: Arc::default(),
             live: Arc::default(),
             mode: Arc::default(),
+            why: Arc::default(),
             shell: None,
             press: None,
             _stream: None,
@@ -304,6 +342,12 @@ impl DeviceScreen {
         StreamMode::from_u8(self.mode.load(Ordering::Relaxed))
     }
 
+    /// Why the screen comes more slowly than video would, as far as the
+    /// device said: for the note beside the picture.
+    pub fn fallback_reason(&self) -> Option<String> {
+        self.why.lock().ok()?.clone()
+    }
+
     /// The phone's scrcpy server's controls, while it streams.
     fn control(&self) -> Option<Control> {
         let live = self.live.lock().ok()?;
@@ -314,7 +358,7 @@ impl DeviceScreen {
         let (serial, adb, stop) = (self.serial.clone(), self.adb.clone(), self.stop.clone());
         let quality = self.quality;
         let recorder = self.recorder.clone();
-        let (live, mode) = (self.live.clone(), self.mode.clone());
+        let (live, mode, why) = (self.live.clone(), self.mode.clone(), self.why.clone());
         let (frames, ready) = Latest::new();
         // The phone's clipboard comes from its server's thread.
         let (copied, clipboard) = smol::channel::bounded::<String>(4);
@@ -366,6 +410,7 @@ impl DeviceScreen {
                             recorder: &recorder,
                             live: &live,
                             mode: &mode,
+                            why: &why,
                             copied,
                             quality,
                         };
@@ -664,6 +709,7 @@ struct Phone<'a> {
     recorder: &'a Mutex<Option<Child>>,
     live: &'a Mutex<Option<Live>>,
     mode: &'a std::sync::atomic::AtomicU8,
+    why: &'a Mutex<Option<String>>,
     /// Where the phone's clipboard goes when it was asked for.
     copied: smol::channel::Sender<String>,
     quality: StreamQuality,
@@ -679,6 +725,48 @@ enum Recorded {
     Unsupported,
 }
 
+/// How one run of scrcpy's server went.
+#[derive(Debug, PartialEq, Eq)]
+enum Mirrored {
+    /// The pane closed.
+    Stopped,
+    /// It showed the screen, then ended (the device went away, restarted).
+    Ended,
+    /// It ran and sent no picture in the time given: an encoder that
+    /// stays silent, or a screen that shows nothing (it is off).
+    Silent,
+    /// It did not start, or stopped before its first picture: why.
+    Failed(String),
+}
+
+/// What to do after the runs of scrcpy's server, one for each rung of
+/// [`scrcpy::VideoOptions::ladder`], none of which showed a picture.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterLadder {
+    /// Wait on this rung for as long as it takes. It ran and only stayed
+    /// silent, as every encoder does while the screen is off: asking for
+    /// less would not help, and snapshots would show the same nothing at a
+    /// cost.
+    Wait(usize),
+    /// The server does not work on this device: record the screen. With
+    /// what the device said first, the most telling.
+    Record(String),
+}
+
+fn after_ladder(runs: &[Mirrored]) -> AfterLadder {
+    match runs.iter().position(|run| *run == Mirrored::Silent) {
+        Some(rung) => AfterLadder::Wait(rung),
+        None => AfterLadder::Record(
+            runs.iter()
+                .find_map(|run| match run {
+                    Mirrored::Failed(why) => Some(why.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        ),
+    }
+}
+
 impl Phone<'_> {
     /// Streams frames until the pane closes; `false` when the device cannot,
     /// before any frame was sent. Video from scrcpy's server first, from
@@ -689,19 +777,8 @@ impl Phone<'_> {
         if let Ok(decoder) = crate::h264::Decoder::new() {
             let mut quality = self.quality;
             let mut decoder = decoder;
-            let mut streamed = false;
-            loop {
-                match self.mirror(wireless, &mut decoder, frames, stop) {
-                    Recorded::Stopped => return true,
-                    Recorded::Ended => streamed = true,
-                    // It worked before: the phone went away or is restarting.
-                    Recorded::Unsupported if streamed => {}
-                    Recorded::Unsupported => break,
-                }
-                if stop.load(Ordering::Relaxed) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_secs(1));
+            if self.serve(wireless, display, &mut decoder, frames, stop) {
+                return true;
             }
             tracing::info!("{}: no screen server, recording the screen", self.serial);
             let mut streamed = false;
@@ -716,7 +793,7 @@ impl Phone<'_> {
                 } else {
                     natural
                 };
-                let size = match quality.video_fit() {
+                let size = match quality.video_fit(display) {
                     Some(fit) => video_size(shape, fit),
                     None => video_size(shape, shape),
                 };
@@ -773,69 +850,190 @@ impl Phone<'_> {
         }
     }
 
-    /// One run of scrcpy's server, its video decoded as it arrives, its
-    /// controls there for the pane meanwhile.
-    fn mirror(
+    /// The screen through scrcpy's server until the pane closes (`true`),
+    /// or not at all (`false`): asked for less and less until a picture
+    /// comes, then served that way for as long as the pane is open.
+    fn serve(
         &self,
         wireless: bool,
+        display: Option<(u32, u32)>,
         decoder: &mut crate::h264::Decoder,
         frames: &Latest,
         stop: &AtomicBool,
-    ) -> Recorded {
+    ) -> bool {
+        let rungs = self.quality.video_options(wireless, display).ladder();
+        let mut runs = Vec::new();
+        let mut found = None;
+        for (rung, options) in rungs.iter().enumerate() {
+            let run = self.mirror(*options, Some(FIRST_PICTURE), decoder, frames, stop);
+            match &run {
+                Mirrored::Stopped => return true,
+                Mirrored::Ended => {
+                    found = Some(rung);
+                    break;
+                }
+                Mirrored::Silent => tracing::info!(
+                    "{}: the screen server sent no picture in {FIRST_PICTURE:?} ({options:?})",
+                    self.serial
+                ),
+                Mirrored::Failed(why) => tracing::info!(
+                    "{}: the screen server failed ({options:?}): {why}",
+                    self.serial
+                ),
+            }
+            runs.push(run);
+        }
+        if found.is_none() {
+            match after_ladder(&runs) {
+                AfterLadder::Wait(rung) => {
+                    tracing::info!(
+                        "{}: waiting for the screen's first picture ({:?})",
+                        self.serial,
+                        rungs[rung]
+                    );
+                    match self.mirror(rungs[rung], None, decoder, frames, stop) {
+                        Mirrored::Stopped => return true,
+                        Mirrored::Ended => found = Some(rung),
+                        Mirrored::Silent => self.say(String::new()),
+                        Mirrored::Failed(why) => self.say(why),
+                    }
+                }
+                AfterLadder::Record(why) => self.say(why),
+            }
+        }
+        let Some(rung) = found else {
+            return false;
+        };
+        // It worked: when it ends, the device went away or is restarting,
+        // and it is started the same way once the device is back.
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            match self.mirror(rungs[rung], None, decoder, frames, stop) {
+                Mirrored::Stopped => return true,
+                Mirrored::Failed(why) => {
+                    tracing::debug!("{}: the screen server is not back: {why}", self.serial)
+                }
+                Mirrored::Ended | Mirrored::Silent => {}
+            }
+        }
+    }
+
+    /// Keeps why scrcpy's server gave no video, for the note beside the
+    /// picture that comes another way.
+    fn say(&self, why: String) {
+        if let Ok(mut slot) = self.why.lock() {
+            *slot = Some(why).filter(|why| !why.is_empty());
+        }
+    }
+
+    /// One run of scrcpy's server, its video decoded as it arrives, its
+    /// controls there for the pane meanwhile. With `first_picture`, a run
+    /// that shows nothing for that long is ended.
+    fn mirror(
+        &self,
+        options: scrcpy::VideoOptions,
+        first_picture: Option<Duration>,
+        decoder: &mut crate::h264::Decoder,
+        frames: &Latest,
+        stop: &AtomicBool,
+    ) -> Mirrored {
         let copied = self.copied.clone();
-        let started = scrcpy::start(
-            self.adb,
-            self.serial,
-            self.quality.video_options(wireless),
-            move |text| {
-                let _ = copied.try_send(text);
-            },
-        );
+        let started = scrcpy::start(self.adb, self.serial, options, move |text| {
+            let _ = copied.try_send(text);
+        });
         let (mut video, control, server) = match started {
             Ok(started) => started,
-            Err(err) => {
-                tracing::info!("{}: no screen server: {err:#}", self.serial);
-                return Recorded::Unsupported;
-            }
+            Err(err) => return Mirrored::Failed(format!("{err:#}")),
         };
         let server = Arc::new(server);
         if let Ok(mut live) = self.live.lock() {
             *live = Some(Live {
-                control,
+                control: control.clone(),
                 server: server.clone(),
             });
         }
+        let deadline = first_picture.map(|wait| Instant::now() + wait);
         // Pictures shown, and decoding failures.
         let (mut shown, mut failed) = (0usize, 0usize);
+        // The size of the video, as the server says it.
+        let mut size = None;
+        let mut restarted: Option<Instant> = None;
         let ended = loop {
             if stop.load(Ordering::Relaxed) {
-                break Recorded::Stopped;
+                break Mirrored::Stopped;
+            }
+            if let Some(deadline) = deadline.filter(|_| shown == 0) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break Mirrored::Silent;
+                }
+                video.wait_at_most(Some(left));
             }
             let data = match video.next() {
-                // The size is in the parameter sets that follow.
-                Ok(scrcpy::Packet::Session { .. }) => continue,
+                Ok(scrcpy::Packet::Session { width, height }) => {
+                    size = Some((width, height));
+                    continue;
+                }
                 Ok(scrcpy::Packet::Config(data) | scrcpy::Packet::Picture(data)) => data,
-                Err(_) if shown > 0 => break Recorded::Ended,
+                Err(_) if shown > 0 => break Mirrored::Ended,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break Mirrored::Silent;
+                }
                 Err(_) => {
-                    tracing::info!("{}: the screen server said: {}", self.serial, server.said());
-                    break Recorded::Unsupported;
+                    break Mirrored::Failed(format!(
+                        "the screen server stopped: {}",
+                        server.said()
+                    ));
                 }
             };
             match decoder.decode(&crate::h264::split_nals(&data)) {
                 Ok(Some(frame)) => {
+                    if shown == 0 {
+                        // From here the video is waited for as long as
+                        // the screen is still.
+                        video.wait_at_most(None);
+                        tracing::info!(
+                            "{}: mirroring at {}x{} (video {size:?}, encoder {}, {options:?})",
+                            self.serial,
+                            frame.width,
+                            frame.height,
+                            server.encoder().as_deref().unwrap_or("not said"),
+                        );
+                    }
                     shown += 1;
                     self.mode.store(StreamMode::Video as u8, Ordering::Relaxed);
+                    let frame = match size {
+                        Some(size) => cropped(frame, size),
+                        None => frame,
+                    };
                     if !frames.put(Ok(frame)) {
-                        break Recorded::Stopped;
+                        break Mirrored::Stopped;
                     }
                 }
                 Ok(None) => {}
                 Err(err) => {
                     failed += 1;
-                    tracing::info!("decoding the screen: {err:#}");
+                    tracing::info!("{}: decoding the screen: {err:#}", self.serial);
                     // A decoder that never makes a picture is not one to keep.
                     if shown == 0 && failed >= 3 {
-                        break Recorded::Unsupported;
+                        break Mirrored::Failed(format!(
+                            "this computer could not decode the device's video ({err:#})"
+                        ));
+                    }
+                    // One that lost its place gets a video from the start:
+                    // the next key picture is ten seconds away otherwise,
+                    // and the picture broken until then.
+                    if shown > 0 && restarted.is_none_or(|at| at.elapsed() >= VIDEO_RESTARTS) {
+                        restarted = Some(Instant::now());
+                        control.restart_video();
                     }
                 }
             }
@@ -846,7 +1044,7 @@ impl Phone<'_> {
         }
         drop(server);
         if stop.load(Ordering::Relaxed) {
-            return Recorded::Stopped;
+            return Mirrored::Stopped;
         }
         ended
     }
@@ -943,6 +1141,9 @@ impl Phone<'_> {
         // Pictures shown, and decoding failures.
         let mut counts = (0usize, 0usize);
         let mut turn = TurnWatch::default();
+        // What came first, while no picture has: where `screenrecord`
+        // cannot record, it is words that say why.
+        let mut first = Vec::new();
         let mut decode = |pictures: Vec<Vec<Vec<u8>>>,
                           counts: &mut (usize, usize),
                           turn: &mut TurnWatch|
@@ -966,7 +1167,7 @@ impl Phone<'_> {
             }
             true
         };
-        loop {
+        let ended = loop {
             if stop.load(Ordering::Relaxed) {
                 break Recorded::Stopped;
             }
@@ -988,7 +1189,12 @@ impl Phone<'_> {
                 PICTURE_GAP
             };
             let pictures = match arrived.recv_timeout(wait) {
-                Ok(bytes) => assembler.push(&bytes),
+                Ok(bytes) => {
+                    if counts.0 == 0 && first.len() < 300 {
+                        first.extend(bytes.iter().take(300 - first.len()));
+                    }
+                    assembler.push(&bytes)
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => assembler.flush(),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     let pictures = assembler.flush();
@@ -1003,7 +1209,16 @@ impl Phone<'_> {
             if !decode(pictures, &mut counts, &mut turn) {
                 break Recorded::Stopped;
             }
+        };
+        if matches!(ended, Recorded::Unsupported) {
+            tracing::info!(
+                "{}: screenrecord gave no video ({} decoding failures); it began: {:?}",
+                self.serial,
+                counts.1,
+                String::from_utf8_lossy(&first)
+            );
         }
+        ended
     }
 
     /// One `screenrecord --output-format=frames` run: each frame is a
@@ -1215,10 +1430,10 @@ fn parse_frame(packet: &[u8]) -> Option<Frame> {
     Some(Frame::from_rgb_slice(width, height, &rows))
 }
 
-/// Polls `screencap` a few times a second: a grab is the whole screen read
-/// back and sent, and as fast as the device answers would leave it hard to
-/// use. Raw pixels are faster on emulators and fast cables; PNG is used if
-/// a raw grab is slow.
+/// Polls `screencap`, a few times a second where a grab is quick: it is
+/// the whole screen read back and sent, and as fast as the device answers
+/// would leave it hard to use. Raw pixels are faster on emulators and fast
+/// cables; PNG is used if a raw grab is slow.
 fn poll_adb(adb: &Adb, serial: &str, frames: &Latest, stop: &AtomicBool) {
     let mut raw = true;
     let mut failures = 0;
@@ -1242,8 +1457,51 @@ fn poll_adb(adb: &Adb, serial: &str, frames: &Latest, stop: &AtomicBool) {
                 }
             }
         }
-        std::thread::sleep(SNAPSHOT_INTERVAL.saturating_sub(started.elapsed()));
+        // In short sleeps: the pane closing is noticed meanwhile.
+        let rested = Instant::now() + snapshot_rest(started.elapsed());
+        while !stop.load(Ordering::Relaxed) {
+            let left = rested.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
     }
+}
+
+/// How long a device is left alone after a snapshot that took `took`:
+/// until [`SNAPSHOT_INTERVAL`] after it began, and twice as long as it
+/// took at least. A snapshot of a 4K panel is 33 MB of pixels read back,
+/// compressed and sent, seconds of work for its processor: one after
+/// another would keep it busy all the time, a third of the time leaves
+/// the panel as it is to use.
+fn snapshot_rest(took: Duration) -> Duration {
+    SNAPSHOT_INTERVAL
+        .saturating_sub(took)
+        .max(took * 2)
+        .min(SNAPSHOT_REST_MOST)
+}
+
+/// The picture at the size the server says its video has. A decoder may
+/// hand over whole macroblocks (Media Foundation: 1088 rows for a video
+/// of 1080): the rows beyond the video are not part of the screen, and
+/// the server ignores every touch that is not meant for a video of
+/// exactly its size.
+fn cropped(frame: Frame, (width, height): (u32, u32)) -> Frame {
+    let padded = (frame.width, frame.height) != (width, height)
+        && (1..=frame.width).contains(&width)
+        && (1..=frame.height).contains(&height)
+        && frame.width - width < 16
+        && frame.height - height < 16;
+    if !padded {
+        return frame;
+    }
+    let (row, kept) = (frame.width as usize * 4, width as usize * 4);
+    let mut pixels = Vec::with_capacity(kept * height as usize);
+    for line in frame.bgra().chunks_exact(row).take(height as usize) {
+        pixels.extend_from_slice(&line[..kept]);
+    }
+    Frame::from_bgra(width, height, pixels)
 }
 
 /// The newest frame (or error) from a source thread, waiting for the UI.
@@ -1349,11 +1607,113 @@ mod tests {
         let tablet = (1200, 1920);
         let sizes: Vec<_> = StreamQuality::ALL
             .into_iter()
-            .map(|quality| video_size(tablet, quality.video_fit().unwrap_or(tablet)))
+            .map(|quality| video_size(tablet, quality.video_fit(Some(tablet)).unwrap_or(tablet)))
             .collect();
         assert_eq!(sizes, [(480, 768), (720, 1152), (1072, 1728), (1200, 1920)]);
         assert_eq!(StreamQuality::from_key("high"), StreamQuality::High);
         assert_eq!(StreamQuality::from_key(""), StreamQuality::Medium);
+    }
+
+    #[test]
+    fn a_4k_panel_is_asked_for_what_a_pane_shows() {
+        let panel = Some((3840, 2160));
+        let asked = |quality: StreamQuality| quality.video_options(false, panel);
+        // The longer side, whichever way the display is built.
+        assert_eq!(asked(StreamQuality::Medium).max_size, 1280);
+        assert_eq!(asked(StreamQuality::High).max_size, 1920);
+        // Not its own size, which no pane shows: 1440p at most.
+        assert_eq!(asked(StreamQuality::Full).max_size, 2560);
+        assert_eq!(
+            StreamQuality::Full
+                .video_options(false, Some((2160, 3840)))
+                .max_size,
+            2560
+        );
+        assert_eq!(
+            video_size((3840, 2160), StreamQuality::Full.video_fit(panel).unwrap()),
+            (2560, 1440)
+        );
+        assert_eq!(
+            video_size(
+                (3840, 2160),
+                StreamQuality::Medium.video_fit(panel).unwrap()
+            ),
+            (1280, 720)
+        );
+        // Phones, the largest too, and a device of unknown size are
+        // streamed at their own size, as before.
+        for phone in [Some((1080, 2400)), Some((1440, 3200)), None] {
+            let full = StreamQuality::Full.video_options(false, phone);
+            assert_eq!((full.max_size, full.alignment), (0, 1));
+        }
+        let medium = asked(StreamQuality::Medium);
+        assert_eq!(
+            (medium.bit_rate, medium.max_fps, medium.alignment),
+            (8_000_000, 60, 8)
+        );
+        assert_eq!(medium.encoder, None);
+        assert_eq!(
+            StreamQuality::Medium.video_options(true, panel).bit_rate,
+            4_000_000
+        );
+    }
+
+    #[test]
+    fn a_silent_server_is_waited_for_and_a_failing_one_is_not() {
+        let failed = |why: &str| Mirrored::Failed(why.into());
+        // Every run failed: the screen is recorded, with what the device
+        // said first.
+        assert_eq!(
+            after_ladder(&[failed("no encoder"), failed("still none")]),
+            AfterLadder::Record("no encoder".into())
+        );
+        assert_eq!(after_ladder(&[]), AfterLadder::Record(String::new()));
+        // A run that only stayed silent is waited on (the screen is off),
+        // the first of them: the one that asked for most.
+        assert_eq!(
+            after_ladder(&[failed("no encoder"), Mirrored::Silent, Mirrored::Silent]),
+            AfterLadder::Wait(1)
+        );
+        assert_eq!(
+            after_ladder(&[Mirrored::Silent, failed("unknown encoder")]),
+            AfterLadder::Wait(0)
+        );
+    }
+
+    #[test]
+    fn a_device_is_left_alone_between_snapshots() {
+        let ms = Duration::from_millis;
+        // A quick grab: four a second, as before.
+        assert_eq!(snapshot_rest(ms(50)), ms(200));
+        assert_eq!(snapshot_rest(ms(0)), ms(250));
+        // A slow one (a 4K panel): twice as long as it took.
+        assert_eq!(snapshot_rest(ms(300)), ms(600));
+        assert_eq!(snapshot_rest(ms(1500)), ms(3000));
+        // But not for ever.
+        assert_eq!(snapshot_rest(ms(9000)), SNAPSHOT_REST_MOST);
+    }
+
+    #[test]
+    fn a_picture_of_whole_macroblocks_is_cut_to_the_video() {
+        // 4 by 3 pixels, each its own number, decoded for a video 3 by 2.
+        let pixels: Vec<u8> = (0..12u8).flat_map(|n| [n, n, n, 255]).collect();
+        let frame = Frame::from_bgra(4, 3, pixels);
+        let cut = cropped(frame.clone(), (3, 2));
+        assert_eq!((cut.width, cut.height), (3, 2));
+        let kept: Vec<u8> = cut.bgra().chunks(4).map(|pixel| pixel[0]).collect();
+        assert_eq!(kept, [0, 1, 2, 4, 5, 6]);
+        // The same size is the same picture (not copied).
+        let same = cropped(frame.clone(), (4, 3));
+        assert_eq!(same.bgra().as_ptr(), frame.bgra().as_ptr());
+        // A video of another size altogether (turned, or a new one that
+        // the decoder has not reached yet) is left as it is.
+        for size in [(3, 4), (0, 0), (5, 3)] {
+            let left = cropped(frame.clone(), size);
+            assert_eq!((left.width, left.height), (4, 3));
+        }
+        let big = Frame::from_bgra(40, 20, vec![0; 40 * 20 * 4]);
+        let left = cropped(big, (20, 20));
+        assert_eq!((left.width, left.height), (40, 20));
     }
 
     /// A `width` x `height` picture, black but for `lit` (x, y) places.

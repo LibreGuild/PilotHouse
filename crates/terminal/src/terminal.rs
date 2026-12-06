@@ -570,6 +570,18 @@ impl Terminal {
         self.paste(text);
     }
 
+    /// Whether the program asked for pastes to be marked as such: a full
+    /// screen program (an agent's CLI) does once it reads what is typed, so
+    /// a paste before that would be read by the shell under it.
+    pub fn takes_pastes(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Presses Enter in the program: what was pasted for it is sent.
+    pub fn press_enter(&self) {
+        self.write(b"\r".to_vec());
+    }
+
     /// Pastes `text`, bracketed when the program asked for that.
     pub(crate) fn paste(&self, text: &str) {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);

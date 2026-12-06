@@ -165,7 +165,8 @@ impl Slides {
             .map(|held| held.live.clone())
     }
 
-    /// Lets go of a deck (it was deleted).
+    /// Lets go of a deck, and with it the watcher of its folder (it is
+    /// being deleted or renamed); held again at the next request for it.
     pub fn close(&self, id: &str) {
         self.open
             .lock()
@@ -482,6 +483,10 @@ impl Kind for Handler {
         }
         let reading = matches!(visit.request.method.as_str(), "GET" | "HEAD");
         (reading && matches!(path, "/" | "/index.html")).then(|| self.0.page(visit))
+    }
+
+    fn let_go(&self, id: &str) {
+        self.0.close(id);
     }
 }
 

@@ -9,15 +9,16 @@
 //! opens what every agent has said of its own.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     popover::Popover,
     status_bar::StatusBar,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div,
 };
 use ph_ui::{Icons, MenuButton as _};
@@ -698,6 +699,39 @@ fn drive_item(
     )
 }
 
+/// The workspace's folders with a repository, over the branch picker: the
+/// branches, fetch, pull and push under it are those of the one chosen (as
+/// the Git tab's own folder choice, which this is the same as). Buttons in
+/// a row, not a menu: a menu over the popover would close it.
+fn git_folders_row(
+    space: &gpui_kit::Entity<crate::workspace_screen::WorkspaceScreen>,
+    folders: Vec<(usize, String)>,
+    current: usize,
+    cx: &gpui_kit::App,
+) -> impl IntoElement {
+    h_flex()
+        .w(ph_ui::rems_from_px(420.))
+        .flex_wrap()
+        .gap_1()
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .children(folders.into_iter().map(|(ix, name)| {
+            let space = space.downgrade();
+            Button::new(SharedString::from(format!("branch-folder-{name}")))
+                .xsmall()
+                .ghost()
+                .selected(ix == current)
+                .icon(IconName::Folder)
+                .label(name)
+                .on_click(move |_, window, cx| {
+                    _ = space.update(cx, |space, cx| space.set_git_folder(ix, window, cx));
+                })
+        }))
+}
+
 /// Branch, ahead/behind and a running operation; opens the branch picker.
 fn branch_item(
     space: &gpui_kit::Entity<crate::workspace_screen::WorkspaceScreen>,
@@ -762,9 +796,19 @@ fn branch_item(
             .anchor(gpui_kit::Anchor::BottomLeft)
             .trigger(trigger)
             .content(move |_, window, cx| {
-                let picker = space.update(cx, |space, cx| space.branch_picker(window, cx));
+                let (picker, folders, current) = space.update(cx, |space, cx| {
+                    (
+                        space.branch_picker(window, cx),
+                        space.git_folders(),
+                        space.git_folder(),
+                    )
+                });
                 picker.update(cx, |picker, cx| picker.focus_when_opened(window, cx));
-                picker
+                v_flex()
+                    .when(!folders.is_empty(), |this| {
+                        this.child(git_folders_row(&space, folders, current, cx))
+                    })
+                    .child(picker)
             })
             .into_any_element(),
     )

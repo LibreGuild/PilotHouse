@@ -59,14 +59,12 @@ pub(super) fn choices(
 }
 
 impl ChatPanel {
-    /// Whether sessions have their CLI form in this panel (a workspace's
-    /// chat with the terminal feature; not a review's chat, a read-only
-    /// place or the quick chat).
+    /// Whether sessions have their CLI form in this panel: wherever
+    /// whoever shows it gave it one ([`ChatPanel::set_cli_view`]: a
+    /// workspace's chat, a review's, the chat beside a deck or a board),
+    /// in a build with terminals. The quick chat has none.
     pub(super) fn has_cli_form(&self) -> bool {
-        self.cli_view.is_some()
-            && self.context.is_none()
-            && !self.project.read_only
-            && ph_brand::enabled(ph_brand::Feature::Terminal)
+        self.cli_view.is_some() && ph_brand::enabled(ph_brand::Feature::Terminal)
     }
 
     fn cli_choices(&self, cx: &App) -> Vec<Choice> {

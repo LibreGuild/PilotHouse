@@ -75,6 +75,7 @@ pub(crate) fn install(cx: &mut App) {
             show: Rc::new(show),
             open_in_workspace: Rc::new(open_in_workspace),
             trash: ph_files::file_ops::trash,
+            letting_go,
             renamed,
             kinds,
         },
@@ -245,6 +246,30 @@ fn said(made: Made, id: &str, what: &serde_json::Value, cx: &mut App) {
 /// An artifact was renamed in the list. The chats of a deck or a
 /// whiteboard are kept by its folder, which took the new name; and a deck
 /// says the name of itself.
+/// A deck or a board is about to be deleted: its window closes, and the
+/// agents and shells of its own chats, which were started in its folder,
+/// stop. (Windows moves no folder a program was started in; and a window
+/// on something that is gone shows nothing.) A workspace's chats working
+/// on it run in the workspace's folders, and go on.
+fn letting_go(artifact: &ph_artifacts::Artifact, cx: &mut App) {
+    let kind = artifact.manifest.kind.as_str();
+    if kind == ph_slides::deck::KIND {
+        crate::slides_window::close(artifact.id(), cx);
+    } else if kind == ph_boards::board::KIND {
+        crate::board_window::close(artifact.id(), cx);
+    } else {
+        return;
+    }
+    match AppState::store(cx).presentation_space_at(&artifact.folder) {
+        Ok(Some(space)) => {
+            ph_agent::ChatHub::remove(space.id, cx);
+            ph_terminal::TerminalHub::remove(space.id, cx);
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!("an artifact's own chats could not be found: {err:#}"),
+    }
+}
+
 fn renamed(artifact: &ph_artifacts::Artifact, before: &std::path::Path, cx: &mut App) {
     let kind = artifact.manifest.kind.as_str();
     if kind != ph_slides::deck::KIND && kind != ph_boards::board::KIND {

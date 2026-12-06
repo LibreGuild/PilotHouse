@@ -459,9 +459,15 @@ fn launch(
             vars.extend(
                 spec.env
                     .iter()
-                    .map(|(name, value)| (name.to_string(), value.to_string()))
-                    .chain(env),
+                    .map(|(name, value)| (name.to_string(), value.to_string())),
             );
+            // Codex's adapter runs the user's own Codex when that is the
+            // newer one: the models a chat offers are those of the Codex
+            // it runs.
+            if spec.id == "codex" {
+                crate::codex::run_own(&mut vars, &env);
+            }
+            vars.extend(env);
             RpcProcess::spawn(&program, &args, cwd, &vars).map_err(|err| {
                 SharedString::from(format!("Could not start {}: {err:#}", spec.name))
             })

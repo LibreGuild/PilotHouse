@@ -99,6 +99,15 @@ pub struct Manifest {
     /// The port of its address on the network while it is shared (0 until
     /// it first was).
     pub share_port: u16,
+    /// Whether it is shared: kept, so what was shared when the app quit is
+    /// shared again when it starts, on the same link, until its owner
+    /// stops it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// Those it is shared with only look (they take part unless this says
+    /// otherwise), as last chosen.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub share_look_only: bool,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }
@@ -197,6 +206,7 @@ pub fn list(root: &Path) -> Vec<Artifact> {
             // Nor does a copy answer to the original's link.
             artifact.manifest.share_key.clear();
             artifact.manifest.share_port = 0;
+            artifact.manifest.shared = false;
         }
         if fresh_port {
             artifact.manifest.port = 0;
@@ -707,10 +717,20 @@ pub fn set_source(artifact: &Artifact, source: Option<Source>) -> Result<()> {
 }
 
 /// Notes the key and the port `artifact` is shared with.
-pub fn set_share(artifact: &Artifact, key: &str, port: u16) -> Result<()> {
+pub fn set_share(artifact: &Artifact, key: &str, port: u16, take_part: bool) -> Result<()> {
     let mut changed = artifact.clone();
     changed.manifest.share_key = key.to_string();
     changed.manifest.share_port = port;
+    changed.manifest.shared = true;
+    changed.manifest.share_look_only = !take_part;
+    changed.save()
+}
+
+/// Notes that `artifact` is shared no more. Its key and port stay: shared
+/// again, it has the link it had.
+pub fn set_unshared(artifact: &Artifact) -> Result<()> {
+    let mut changed = artifact.clone();
+    changed.manifest.shared = false;
     changed.save()
 }
 

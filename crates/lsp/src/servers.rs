@@ -20,6 +20,24 @@ pub struct ServerSpec {
     pub safe_untrusted: bool,
 }
 
+impl ServerSpec {
+    /// The command that installs it, where `install` is one that can be
+    /// run as it stands: a package manager's (`npm install -g …`, `rustup
+    /// component add …`, `pip`, `go`, `dotnet`, `gem`; Homebrew's on a
+    /// Mac). Words of advice (a toolchain it comes with, a choice of
+    /// ways) are for reading, and give none.
+    pub fn install_command(&self) -> Option<&'static str> {
+        // "brew install jdtls (Eclipse JDT Language Server)": the command
+        // is what stands before the note.
+        let command = self.install.split(" (").next()?.trim();
+        match command.split(' ').next()? {
+            "rustup" | "npm" | "pip" | "go" | "dotnet" | "gem" => Some(command),
+            "brew" if cfg!(target_os = "macos") => Some(command),
+            _ => None,
+        }
+    }
+}
+
 /// Known servers, in order of preference per language.
 pub const SERVERS: &[ServerSpec] = &[
     ServerSpec {
@@ -252,6 +270,28 @@ pub fn find(path: &Path) -> Option<(&'static ServerSpec, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_command_that_can_be_run_is_one() {
+        let of = |name: &str| {
+            SERVERS
+                .iter()
+                .find(|spec| spec.name == name)
+                .and_then(ServerSpec::install_command)
+        };
+        assert_eq!(
+            of("rust-analyzer"),
+            Some("rustup component add rust-analyzer")
+        );
+        assert_eq!(of("Pyright"), Some("npm install -g pyright"));
+        // Advice, not a command.
+        assert_eq!(of("Swift"), None);
+        assert_eq!(of("clangd"), None);
+        // The note after the command is not part of it.
+        if cfg!(target_os = "macos") {
+            assert_eq!(of("Java"), Some("brew install jdtls"));
+        }
+    }
 
     #[test]
     fn picks_by_extension() {

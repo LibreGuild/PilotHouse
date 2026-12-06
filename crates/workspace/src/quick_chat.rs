@@ -632,7 +632,7 @@ fn open(cx: &mut App) -> anyhow::Result<()> {
 
 /// Windows: above every window that is not on top itself.
 #[cfg(windows)]
-fn stay_on_top(window: &Window) {
+pub(crate) fn stay_on_top(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
@@ -659,7 +659,7 @@ fn stay_on_top(window: &Window) {
 
 /// macOS: the panel floats already; Linux: the window manager's to say.
 #[cfg(not(windows))]
-fn stay_on_top(_: &Window) {}
+pub(crate) fn stay_on_top(_: &Window) {}
 
 /// The quick chat window: a chat of the workspace for chats that need no
 /// folder (Scratch).

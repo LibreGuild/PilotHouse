@@ -499,6 +499,15 @@ impl Kind for Handler {
         }
         matches!(path, "/" | "/index.html").then(|| self.0.page(visit))
     }
+
+    fn let_go(&self, id: &str) {
+        // The watcher of its folder goes; the next request watches anew.
+        self.0
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
 }
 
 /// A drawing (SVG) from a board's `media/`. It is shown as a picture, but

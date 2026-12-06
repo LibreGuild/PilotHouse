@@ -73,6 +73,19 @@ impl ResultTab {
         }
     }
 
+    /// One of the four names every workspace has, by its key (what is
+    /// kept of the names that were closed).
+    pub(crate) fn fixed_from_key(key: &str) -> Option<Self> {
+        [
+            ResultTab::Git,
+            ResultTab::Preview,
+            ResultTab::Terminal,
+            ResultTab::Files,
+        ]
+        .into_iter()
+        .find(|tab| tab.key() == key)
+    }
+
     /// Its element id's last part (`context-tab-<key>`), which tests and
     /// the automation socket click.
     pub(crate) fn key(self) -> &'static str {

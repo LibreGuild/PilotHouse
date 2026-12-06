@@ -26,7 +26,7 @@ use std::net::{Shutdown, TcpStream};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 
@@ -42,14 +42,28 @@ const DEVICE_PATH: &str = "/data/local/tmp/pilothouse-scrcpy-server.jar";
 /// `"h264"` as the codec id the video starts with.
 const H264: u32 = 0x6832_3634;
 /// How long the server may take to listen: it is a Java program started on
-/// the phone, about a second on a fast one.
-const CONNECT_TRIES: usize = 100;
+/// the phone, about a second on a fast one, several on the slow processor
+/// of a wall panel (and its file may still be arriving, see [`launch`]).
+const LISTEN_WAIT: Duration = Duration::from_secs(20);
 const CONNECT_PAUSE: Duration = Duration::from_millis(100);
+/// How long the server may take from answering to naming its video: it
+/// makes the encoder in between, which a slow device takes seconds over.
+/// (scrcpy itself waits for as long as it takes.)
+const HEADER_WAIT: Duration = Duration::from_secs(20);
+/// How long the server's file may take to be whole on the device, in
+/// tenths of a second.
+const FILE_TRIES: u32 = 100;
+/// How long the server's last words are given to arrive, once it has gone.
+const LAST_WORDS: Duration = Duration::from_millis(150);
+/// Android's own H.264 encoders, which need no hardware: tried where the
+/// device's encoder fails or stays silent. The first is there from
+/// Android 10, the second before it.
+const SOFTWARE_ENCODERS: [&str; 2] = ["c2.android.avc.encoder", "OMX.google.h264.encoder"];
 /// How long the phone is given to paste before the next message.
 const PASTE_SETTLES: Duration = Duration::from_millis(150);
 
 /// What is asked of the phone's encoder.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VideoOptions {
     /// The longer side of the video at most (0: the display's own size).
     pub max_size: u32,
@@ -58,6 +72,44 @@ pub(crate) struct VideoOptions {
     /// Pictures per second at most: a 120 Hz screen is not encoded 120
     /// times a second for a pane drawn 30 times.
     pub max_fps: u32,
+    /// What the video's width and height are multiples of, at least. The
+    /// server asks the encoder what it needs, and some encoders say less
+    /// than they need: a picture of another size then comes out garbled.
+    pub alignment: u32,
+    /// The encoder, by name (`None`: the device's own choice, its
+    /// hardware encoder).
+    pub encoder: Option<&'static str>,
+}
+
+impl VideoOptions {
+    /// What is asked in turn until a picture comes, as scrcpy's users do
+    /// by hand and Android Studio's mirroring by itself: this; then less
+    /// of the same encoder (smaller, half the pictures, sizes every
+    /// encoder takes); then Android's own software encoders, small enough
+    /// to cost the device little. Only then is the screen recorded or
+    /// shown in snapshots.
+    pub(crate) fn ladder(self) -> Vec<VideoOptions> {
+        let within = |most: u32| match self.max_size {
+            0 => most,
+            asked => asked.min(most),
+        };
+        let less = VideoOptions {
+            // 1024 wide is 576 high on a 16:9 screen: both whole
+            // macroblocks.
+            max_size: within(1024),
+            bit_rate: self.bit_rate.min(4_000_000),
+            max_fps: self.max_fps.min(30),
+            alignment: 16,
+            encoder: None,
+        };
+        let mut rungs = vec![self, less];
+        rungs.extend(SOFTWARE_ENCODERS.map(|encoder| VideoOptions {
+            bit_rate: self.bit_rate.min(2_000_000),
+            encoder: Some(encoder),
+            ..less
+        }));
+        rungs
+    }
 }
 
 /// One packet of the video.
@@ -77,6 +129,14 @@ pub(crate) struct Video {
 }
 
 impl Video {
+    /// How long [`Video::next`] waits for a packet (`None`: for as long as
+    /// the screen is still). A wait that ran out leaves the stream cut in
+    /// the middle of a packet: it is not read again.
+    pub(crate) fn wait_at_most(&self, wait: Option<Duration>) {
+        let wait = wait.map(|wait| wait.max(Duration::from_millis(1)));
+        let _ = self.socket.set_read_timeout(wait);
+    }
+
     /// The next packet; an error when the stream ends.
     pub(crate) fn next(&mut self) -> std::io::Result<Packet> {
         let mut header = [0u8; 12];
@@ -177,6 +237,13 @@ impl Control {
     pub(crate) fn copy(&self, cut: bool) {
         self.send(vec![GET_CLIPBOARD, if cut { 2 } else { 1 }]);
     }
+
+    /// Has the video start again, with its parameter sets and a key
+    /// picture: for a decoder that lost its place (the next key picture
+    /// would otherwise be ten seconds away).
+    pub(crate) fn restart_video(&self) {
+        self.send(vec![RESET_VIDEO]);
+    }
 }
 
 // Message types (scrcpy's `sc_control_msg_type`).
@@ -187,6 +254,7 @@ const INJECT_SCROLL_EVENT: u8 = 3;
 const BACK_OR_SCREEN_ON: u8 = 4;
 const GET_CLIPBOARD: u8 = 8;
 const SET_CLIPBOARD: u8 = 9;
+const RESET_VIDEO: u8 = 17;
 /// The longest text one message types.
 const TEXT_MAX: usize = 300;
 /// The longest text a clipboard message carries (the message is 256 KiB at
@@ -295,6 +363,48 @@ fn read_device_message(socket: &mut impl Read) -> Option<Option<String>> {
     }
 }
 
+/// What the server printed that tells how it went. Its errors come with
+/// their stack, line after line: the first is the one that says why.
+#[derive(Debug, Default)]
+struct Said {
+    last: String,
+    error: Option<String>,
+    encoder: Option<String>,
+}
+
+impl Said {
+    fn heard(&mut self, line: &str) {
+        let line = line.trim();
+        let line = line.strip_prefix("[server] ").unwrap_or(line);
+        if line.is_empty() {
+            return;
+        }
+        let named = ["Using video encoder: '", "Creating encoder by name: '"]
+            .into_iter()
+            .find_map(|before| line.split_once(before))
+            .and_then(|(_, rest)| rest.split('\'').next());
+        if let Some(name) = named {
+            self.encoder = Some(name.to_string());
+        }
+        if line.starts_with("ERROR:") && self.error.is_none() {
+            self.error = Some(line.to_string());
+        }
+        // A line of a stack says nothing by itself.
+        if !line.starts_with("at ") {
+            self.last = line.to_string();
+        }
+    }
+
+    /// Why it stopped, as far as it said.
+    fn telling(&self) -> String {
+        let said = self.error.as_deref().unwrap_or(&self.last);
+        match said.char_indices().nth(240) {
+            Some((end, _)) => format!("{}…", &said[..end]),
+            None => said.to_string(),
+        }
+    }
+}
+
 /// A running server and the way to end it.
 pub(crate) struct Server {
     process: Mutex<Child>,
@@ -303,8 +413,8 @@ pub(crate) struct Server {
     port: u16,
     /// The video connection again, to end a read that waits on it.
     video: TcpStream,
-    /// What the server printed last: why it stopped, when it did.
-    said: Arc<Mutex<String>>,
+    /// What the server printed: why it stopped, when it did.
+    said: Arc<Mutex<Said>>,
     ended: std::sync::atomic::AtomicBool,
 }
 
@@ -330,12 +440,20 @@ impl Server {
         );
     }
 
-    /// What the server printed last.
+    /// Why the server stopped, as far as it said: its first error, or
+    /// its last line. Asked just after it went, its last words are given
+    /// a moment to arrive.
     pub(crate) fn said(&self) -> String {
+        std::thread::sleep(LAST_WORDS);
         self.said
             .lock()
-            .map(|said| said.clone())
+            .map(|said| said.telling())
             .unwrap_or_default()
+    }
+
+    /// The encoder the server uses, once it has said so.
+    pub(crate) fn encoder(&self) -> Option<String> {
+        self.said.lock().ok()?.encoder.clone()
     }
 }
 
@@ -379,29 +497,7 @@ pub(crate) fn start(
     };
     let process = adb
         .command(Some(serial))
-        .args([
-            "shell",
-            &format!("CLASSPATH={DEVICE_PATH}"),
-            "app_process",
-            "/",
-            "com.genymobile.scrcpy.Server",
-            VERSION,
-            &format!("scid={id:08x}"),
-            "log_level=info",
-            "audio=false",
-            // The phone listens and this computer connects: nothing has to
-            // listen here.
-            "tunnel_forward=true",
-            // Nothing of the phone's settings is changed, so nothing is to
-            // be put back by a second process.
-            "cleanup=false",
-            "send_device_meta=false",
-            // The clipboards meet only when asked (Copy, Paste).
-            "clipboard_autosync=false",
-            &format!("max_size={}", options.max_size),
-            &format!("video_bit_rate={}", options.bit_rate),
-            &format!("max_fps={}", options.max_fps),
-        ])
+        .args(["shell", &launch(id, options)])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
@@ -412,16 +508,16 @@ pub(crate) fn start(
             return Err(err).context("starting the screen server");
         }
     };
-    let said: Arc<Mutex<String>> = Arc::default();
+    let said: Arc<Mutex<Said>> = Arc::default();
     if let Some(output) = process.stdout.take() {
-        let said = said.clone();
+        let (said, serial) = (said.clone(), serial.to_string());
         std::thread::Builder::new()
             .name("scrcpy-log".into())
             .spawn(move || {
                 for line in ph_env::lossy_lines(output) {
-                    tracing::info!("screen server: {line}");
+                    tracing::info!("{serial}: screen server: {line}");
                     if let Ok(mut said) = said.lock() {
-                        *said = line;
+                        said.heard(&line);
                     }
                 }
             })
@@ -438,11 +534,10 @@ pub(crate) fn start(
         }
     };
     // The server runs from memory now: its file is not left on the phone
-    // (scrcpy's own clean-up does the same).
-    let (tidy_adb, tidy_serial) = (adb.clone(), serial.to_string());
-    std::thread::spawn(move || {
-        let _ = tidy_adb.shell(&tidy_serial, &format!("rm -f {DEVICE_PATH}"));
-    });
+    // (scrcpy's own clean-up does the same). Done before going on, while
+    // the server makes its encoder: left to a thread, it could remove the
+    // file of the next start, sent a moment after this one failed.
+    let _ = adb.shell(serial, &format!("rm -f {DEVICE_PATH}"));
     let again = match video.try_clone() {
         Ok(again) => again,
         Err(err) => {
@@ -495,8 +590,61 @@ pub(crate) fn start(
     Ok((Video { socket: video }, Control { messages }, server))
 }
 
+/// The command that starts the server on the device, as one line for its
+/// shell.
+///
+/// It first waits for the server's file to be whole. `adb exec-in` (see
+/// [`push_server`]) returns once the file's bytes are handed to adb, not
+/// once the device has written them, and tells nothing of how that went:
+/// over a cable they are there before the next command is, but on a slow
+/// network (a panel on a wall) the server was started on half a file,
+/// which Android cannot read a class from.
+///
+/// The server prints its warnings and errors on its second output, which
+/// is joined to the first here: they are what says why a device gives no
+/// video. Its log is asked for in detail, a handful of lines more as it
+/// starts (the encoder it uses among them).
+fn launch(id: u32, options: VideoOptions) -> String {
+    let size = SERVER.len();
+    let mut line = format!(
+        "f={DEVICE_PATH}; n=0; \
+         while [ \"$(($(wc -c 2>/dev/null <$f)+0))\" != {size} ] && [ $n -lt {FILE_TRIES} ]; \
+         do sleep 0.1; n=$((n+1)); done; \
+         [ $n -lt {FILE_TRIES} ] || echo \"ERROR: the screen server's file did not arrive whole\"; \
+         export CLASSPATH=$f; \
+         exec app_process / com.genymobile.scrcpy.Server {VERSION} scid={id:08x} \
+         log_level=debug audio=false"
+    );
+    let mut add = |option: &str| {
+        line.push(' ');
+        line.push_str(option);
+    };
+    // The phone listens and this computer connects: nothing has to listen
+    // here.
+    add("tunnel_forward=true");
+    // Nothing of the phone's settings is changed, so nothing is to be put
+    // back by a second process.
+    add("cleanup=false");
+    add("send_device_meta=false");
+    // The clipboards meet only when asked (Copy, Paste).
+    add("clipboard_autosync=false");
+    add(&format!("max_size={}", options.max_size));
+    add(&format!("video_bit_rate={}", options.bit_rate));
+    add(&format!("max_fps={}", options.max_fps));
+    if options.alignment > 1 {
+        add(&format!("min_size_alignment={}", options.alignment));
+    }
+    if let Some(encoder) = options.encoder {
+        add(&format!("video_encoder={encoder}"));
+    }
+    add("2>&1");
+    line
+}
+
 /// Puts the server on the phone, through a pipe: no file of it is made on
 /// this computer, where another program could put its own in its place.
+/// (The pipe does not say when the file is whole: [`launch`] waits for
+/// that.)
 fn push_server(adb: &Adb, serial: &str) -> Result<()> {
     let mut push = adb
         .command(Some(serial))
@@ -534,12 +682,15 @@ fn session_id() -> u32 {
 }
 
 /// Connects the video, then the controls, once the server listens.
-fn connect(port: u16, process: &mut Child, said: &Mutex<String>) -> Result<(TcpStream, TcpStream)> {
-    let mut video = None;
-    for _ in 0..CONNECT_TRIES {
+fn connect(port: u16, process: &mut Child, said: &Mutex<Said>) -> Result<(TcpStream, TcpStream)> {
+    let telling = || {
+        std::thread::sleep(LAST_WORDS);
+        said.lock().map(|said| said.telling()).unwrap_or_default()
+    };
+    let deadline = Instant::now() + LISTEN_WAIT;
+    let mut video = loop {
         if let Ok(Some(_)) = process.try_wait() {
-            let said = said.lock().map(|said| said.clone()).unwrap_or_default();
-            bail!("the screen server stopped: {said}");
+            bail!("the screen server stopped: {}", telling());
         }
         // adb takes the connection whether or not the server listens yet:
         // a byte from the server says that it does.
@@ -547,22 +698,27 @@ fn connect(port: u16, process: &mut Child, said: &Mutex<String>) -> Result<(TcpS
             let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
             let mut byte = [1u8; 1];
             if socket.read_exact(&mut byte).is_ok() && byte[0] == 0 {
-                video = Some(socket);
-                break;
+                break socket;
             }
         }
+        if Instant::now() >= deadline {
+            bail!("the screen server did not answer: {}", telling());
+        }
         std::thread::sleep(CONNECT_PAUSE);
-    }
-    let mut video = video.context("the screen server did not answer")?;
+    };
     let control = TcpStream::connect(("127.0.0.1", port)).context("the control connection")?;
     // A touch is a few bytes that must not wait for more to go with them.
     let _ = control.set_nodelay(true);
+    let _ = video.set_read_timeout(Some(HEADER_WAIT));
     let mut codec = [0u8; 4];
-    video
-        .read_exact(&mut codec)
-        .context("the screen server sent no video")?;
-    if u32::from_be_bytes(codec) != H264 {
-        bail!("the screen server sent no H.264 video");
+    if let Err(err) = video.read_exact(&mut codec) {
+        bail!("the screen server sent no video ({err}): {}", telling());
+    }
+    match u32::from_be_bytes(codec) {
+        H264 => {}
+        // In place of a codec: the server could not do what was asked.
+        0 | 1 => bail!("the screen server gave up: {}", telling()),
+        _ => bail!("the screen server sent no H.264 video"),
     }
     // From here the video is waited for as long as the screen is still.
     let _ = video.set_read_timeout(None);
@@ -695,6 +851,136 @@ mod tests {
         assert_eq!(video.next().unwrap(), Packet::Picture(vec![1, 2, 3]));
         writer.join().unwrap();
         assert!(video.next().is_err(), "the end of the stream");
+    }
+
+    #[test]
+    fn less_is_asked_until_a_picture_comes() {
+        let asked = VideoOptions {
+            max_size: 1280,
+            bit_rate: 8_000_000,
+            max_fps: 60,
+            alignment: 8,
+            encoder: None,
+        };
+        let rungs = asked.ladder();
+        assert_eq!(rungs[0], asked, "first what was asked");
+        // Then less of the same encoder, in whole macroblocks.
+        assert_eq!(
+            rungs[1],
+            VideoOptions {
+                max_size: 1024,
+                bit_rate: 4_000_000,
+                max_fps: 30,
+                alignment: 16,
+                encoder: None,
+            }
+        );
+        // Then encoders that need no hardware, asked for little.
+        let software: Vec<_> = rungs[2..].iter().map(|rung| rung.encoder).collect();
+        assert_eq!(
+            software,
+            [
+                Some("c2.android.avc.encoder"),
+                Some("OMX.google.h264.encoder")
+            ]
+        );
+        assert!(
+            rungs[2..].iter().all(|rung| {
+                (rung.max_size, rung.bit_rate, rung.max_fps) == (1024, 2_000_000, 30)
+            })
+        );
+        // Never more than was asked: a low quality stays low, and the
+        // display's own size (0) is not what a failing encoder is asked
+        // for again.
+        let low = VideoOptions {
+            max_size: 854,
+            bit_rate: 1_500_000,
+            ..asked
+        };
+        assert!(
+            low.ladder()
+                .iter()
+                .all(|rung| rung.max_size == 854 && rung.bit_rate == 1_500_000)
+        );
+        let full = VideoOptions {
+            max_size: 0,
+            ..asked
+        };
+        assert_eq!(full.ladder()[0].max_size, 0);
+        assert!(full.ladder()[1..].iter().all(|rung| rung.max_size == 1024));
+    }
+
+    #[test]
+    fn the_server_is_started_once_its_file_is_whole() {
+        let options = VideoOptions {
+            max_size: 1280,
+            bit_rate: 8_000_000,
+            max_fps: 60,
+            alignment: 8,
+            encoder: None,
+        };
+        let line = launch(0x1234, options);
+        // One line: the wait for the file, then the server in the shell's
+        // place, its errors on the output that is read.
+        assert!(!line.contains('\n'));
+        let (wait, server) = line.split_once("exec app_process").unwrap();
+        assert!(wait.contains(&format!("!= {} ]", SERVER.len())));
+        assert!(wait.contains(&format!("f={DEVICE_PATH};")));
+        assert!(server.starts_with(&format!(
+            " / com.genymobile.scrcpy.Server {VERSION} scid=00001234 "
+        )));
+        assert!(server.ends_with(
+            " max_size=1280 video_bit_rate=8000000 max_fps=60 min_size_alignment=8 2>&1"
+        ));
+        // An encoder only when one is named; no alignment below 2.
+        assert!(!line.contains("video_encoder"));
+        let named = VideoOptions {
+            alignment: 1,
+            encoder: Some("c2.android.avc.encoder"),
+            ..options
+        };
+        let line = launch(1, named);
+        assert!(line.ends_with(" max_fps=60 video_encoder=c2.android.avc.encoder 2>&1"));
+        assert!(!line.contains("min_size_alignment"));
+    }
+
+    #[test]
+    fn the_servers_first_error_says_why_it_stopped() {
+        let mut said = Said::default();
+        for line in [
+            "[server] INFO: Device: [rockchip] rockchip Panel (Android 12)",
+            "[server] DEBUG: Using video encoder: 'c2.rk.avc.encoder'",
+            "[server] ERROR: Capture/encoding error: java.lang.IllegalStateException: null",
+            "[server] INFO: Retrying with -m800...",
+            "[server] ERROR: Video encoding error",
+            "java.lang.IllegalStateException",
+            "\tat android.media.MediaCodec.native_dequeueOutputBuffer(Native Method)",
+            "",
+        ] {
+            said.heard(line);
+        }
+        assert_eq!(said.encoder.as_deref(), Some("c2.rk.avc.encoder"));
+        assert_eq!(
+            said.telling(),
+            "ERROR: Capture/encoding error: java.lang.IllegalStateException: null"
+        );
+        assert_eq!(said.last, "java.lang.IllegalStateException");
+        // Without an error, its last line; an encoder asked for by name.
+        let mut said = Said::default();
+        said.heard("[server] DEBUG: Creating encoder by name: 'OMX.google.h264.encoder'");
+        said.heard("[server] DEBUG: Screen streaming stopped");
+        assert_eq!(said.encoder.as_deref(), Some("OMX.google.h264.encoder"));
+        assert_eq!(said.telling(), "DEBUG: Screen streaming stopped");
+        // A long line is cut, between characters.
+        said.heard(&format!("ERROR: {}", "é".repeat(400)));
+        assert_eq!(said.telling().chars().count(), 241);
+    }
+
+    #[test]
+    fn restarting_the_video_is_one_byte() {
+        let (messages, queued) = channel();
+        Control { messages }.restart_video();
+        assert_eq!(queued.recv().unwrap(), [17]);
     }
 
     #[test]

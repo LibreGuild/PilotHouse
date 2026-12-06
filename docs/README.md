@@ -18,12 +18,13 @@ Short, practical notes on how PilotHouse is built. Start with **architecture**, 
 | [features/workspace.md](features/workspace.md) | Window shell: the frame and its islands, the column of icons (Workspaces, Chats, GitHub), workspaces and their folders, the lists, windows, command palette, settings, opening from outside |
 | [features/chat.md](features/chat.md) | Agent chat over ACP, permissions, the approval inbox, mentions |
 | [features/files.md](features/files.md) | File tree, editor, ⌘P finder, project search |
-| [features/previews.md](features/previews.md) | Viewers: rich Markdown and Mermaid, images, data trees, tables, notebooks, audio, video, PDF, databases, archives, fonts |
+| [features/previews.md](features/previews.md) | Viewers: Markdown and Mermaid, images, data trees, tables, notebooks, audio, video, PDF, databases, archives, fonts |
 | [features/pulls.md](features/pulls.md) | GitHub PRs and issues, accounts, agent reviews with findings and re-review, finishing a review |
 | [features/tests.md](features/tests.md) | UI tests: recorded from an agent's browser or device actions, replayed without AI, repaired by an agent |
 | [features/schedules.md](features/schedules.md) | Agent prompts and UI test runs at set times or on events (files, commits, pull requests, checks, chains) |
 | [features/inbox.md](features/inbox.md) | The title-bar inbox (approvals, reminders, finished runs) and to-dos |
 | [features/studio.md](features/studio.md) | Studio: edit a picture or a video by hand or with an agent (crop, mark up, hide, resize, frame, compress; cut, speed up, step frames, export MP4 or GIF) |
+| [features/companion.md](features/companion.md) | The companion: a pixel-art character in a corner of the screen, over every app, that shows when agents work and says when one needs you |
 | [features/tour.md](features/tour.md) | The welcome tour: a few cards that say what the app has, shown once after an install and after an update that added some |
 | [features/slides.md](features/slides.md) | Slides: decks made beside a chat, as web pages in the system's web view (the agent edits files; edit by hand; comments; present; share; export PDF, web page, PNG, PowerPoint; start from a `.pptx`) |
 | [features/artifacts.md](features/artifacts.md) | Artifacts: web pages agents make, kept in a folder of yours and served from this computer; the list, versions, what a page stores, sharing on your network and using one together, live |

@@ -151,6 +151,16 @@ The chat beside the pull request shows the review as begun the moment it is aske
 6. **Written to be read.** A finding is read by someone who has not read the code and decides in a minute whether it matters, so the agent is told how to write it, whatever the template (`ph_review::writing`): a **title** that is one plain sentence saying what goes wrong and for whom (the effect, not the code: *A shopper whose cart was saved before the last update cannot check out*, not *Unhandled error in restore()*); **what happens** (what the code does now, and what it should do); **why it matters** (who notices, and what they see or lose); an **example** (one concrete case, with real values, and what happens then); short sentences, terms explained, no *could potentially*. The three parts are kept in the finding's text under their labels, so the same text reads well on GitHub.
 7. **Checked before it is shown.** The agent is told to go through its findings once more and try to prove each wrong (callers, configuration, tests), and to drop what does not hold: a wrong finding costs the reader more than a small one left out. Then each finding's evidence is looked for in the file at the reviewed commit (whitespace and diff marks aside); found, the finding moves to the lines quoted; not found, it is marked *code not found* and never sent (`ph_review::grounding`).
 8. When the turn ends the round is saved and a short card in the chat says what is new, fixed and open, with **Open findings** and **Check the fixes**. Later messages in that chat are an ordinary conversation.
+9. **Something said in between does not lose the review.** A message sent while the agent reviews (a question, a nudge) may end a turn without the findings block: the round then stays open, the chat says so once, and the first reply that does end with the block is read as the round's findings (`ChatThread::record_round`). So is one that comes after the app was closed and opened again.
+
+### A review in the agent's CLI
+
+With the chat beside the pull request showing a CLI (**Chat | CLI**), or where new sessions of the agent open as a CLI (Settings → Agents), *Review with …*, *Check the fixes*, *Second opinion*, *Explain this pull request* and a question about lines go to the agent's CLI instead of a chat (`CliForm::ask`, `github_view/agents.rs`):
+
+- The CLI in front takes it when it is that agent's, works in the pull request's checkout and is at rest; otherwise a new session starts in a CLI of its own, in the checkout. The request is pasted into it once the program reads what is typed, and sent.
+- **The findings are read from what the agent says there.** When its turn ends (its hooks say so, or its terminal does), its session file's last reply is read for the answer, as a chat's reply is, and the round is saved (`terminal_agents::read_reviews`); a reply without it leaves the round open for the next. The Findings tab, the queue and the Bridge follow as for a chat.
+- A chat here holds its agent to reading (`review_policy`); **in the CLI the agent's own rules for what it may do apply**, and the request says the checkout is read-only. What a pull request carries that would act on the agent is taken out of the checkout either way.
+- An author's claim checked against a finding still runs as a chat: its answer is saved with the finding.
 
 ### Rounds
 
@@ -204,7 +214,7 @@ It is shown as the chat shows a reply: Markdown with its Mermaid diagrams drawn 
 
 ## Review your changes before pushing
 
-**Review** in the Git tab (over the changes) has an agent review what you have not pushed yet: commits ahead of the upstream and work not committed (or only the latter without an upstream), with the repository's rules and learned rules. Its findings come back as **notes on the changed lines**, and **Fix with agent** gives them to the chat. **Review again** carries the findings on, as rounds do for pull requests.
+**Review** in the Git tab (over the changes) has an agent review what you have not pushed yet: commits ahead of the upstream and work not committed (or only the latter without an upstream), with the repository's rules and learned rules. When the round is saved its findings are in the Git tab, wherever the review ran (a chat, or the agent's CLI): under **Findings**, beside *Changes* over the diff, each one in full (its severity and label, what goes wrong, its place, which a click shows in the diff, what happens and why it matters, how to fix it with the code), with **Fix with agent** for one or all of them and **Dismiss** for one that is no problem (`changes_panel/review.rs`, `notes::ReviewFinding`); and as **notes on the changed lines**. The agent is given each finding in full, not its one-line note. **Review again** carries the findings on, as rounds do for pull requests.
 
 ## On the Bridge
 

@@ -18,6 +18,7 @@ mod file_index;
 pub mod file_ops;
 mod file_view;
 mod files_panel;
+mod find_bar;
 pub mod fuzzy;
 mod highlight;
 pub mod large;
@@ -26,6 +27,7 @@ mod name_dialog;
 mod quick_open;
 pub mod roots;
 mod search;
+pub mod server_offer;
 mod symbol_search;
 pub mod symbols;
 mod tree_drag;
@@ -158,7 +160,6 @@ pub const FILE_TREE_CONTEXT: &str = "FileTree";
 /// Registers the file actions' key bindings. `QuickOpen` and `FindInProject`
 /// are bound in the workspace context so they work from anywhere.
 pub fn init(cx: &mut App, workspace_context: &'static str) {
-    ph_preview::rich::init(cx);
     cx.bind_keys([
         KeyBinding::new(
             ph_ui::keys("secondary-p"),

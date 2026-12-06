@@ -4,6 +4,8 @@
 //! natively, Claude Code and Codex through their official ACP adapters (run
 //! with `npx`, which downloads them once), and Antigravity through
 //! PilotHouse's own bridge (`pilothouse agy-acp`, see the `ph-agy` crate).
+//! The Codex adapter carries a Codex of its own, as old as the pin: it is
+//! given the user's Codex to run when that one is newer ([`crate::codex`]).
 //! The agents use the user's own installs and logins; PilotHouse never sees
 //! credentials.
 
@@ -118,6 +120,11 @@ impl AgentSpec {
     }
 }
 
+/// The Codex the pinned Codex adapter carries (`@openai/codex` in its
+/// `package.json`): bump it with the pin. A chat runs the user's own Codex
+/// when that one is at least this new ([`crate::codex`]).
+pub(crate) const CODEX_CARRIED: [u64; 3] = [0, 172, 0];
+
 pub const AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "claude",
@@ -142,7 +149,7 @@ pub const AGENTS: &[AgentSpec] = &[
         name: "Codex",
         cli: "codex",
         launch: Launch::Npx {
-            package: "@agentclientprotocol/codex-acp@2.2.2",
+            package: "@agentclientprotocol/codex-acp@2.13.0",
         },
         login_hint: "Run `codex login` in a terminal once.",
         install: (

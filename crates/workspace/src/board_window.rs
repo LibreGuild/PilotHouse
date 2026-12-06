@@ -246,6 +246,25 @@ fn open_window(
     Ok(())
 }
 
+/// Closes the window of board `id`, if it has one open (it is being
+/// deleted). Now, or when the window that asked is done with its own turn.
+pub(crate) fn close(id: &str, cx: &mut App) {
+    let Some(handle) = cx
+        .try_global::<BoardWindows>()
+        .and_then(|windows| windows.open.get(id).map(|(handle, _)| *handle))
+    else {
+        return;
+    };
+    if handle
+        .update(cx, |_, window, _| window.remove_window())
+        .is_err()
+    {
+        cx.defer(move |cx| {
+            _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+}
+
 /// The board `artifact` was renamed in the list, and its folder took the
 /// new name: the chat of its open window works there from here on (an
 /// agent started in the folder's old name would write beside the board).
@@ -464,7 +483,10 @@ impl BoardWindow {
         let id = artifact.id().to_string();
         let space = project.id;
         let context = Self::context(artifact, &project, workspace);
+        let folder = project.path.clone();
         let chat = cx.new(|cx| ChatPanel::new(store.clone(), project, window, cx));
+        // Its sessions go on in their agent's CLI too, as a workspace's do.
+        let cli = crate::cli_form::CliForm::attach_quietly(&chat, space, folder, window, cx);
         // A workspace has many chats: the one the board was made or last
         // worked on in is the one shown.
         let session = workspace
@@ -496,6 +518,10 @@ impl BoardWindow {
                 _ => cx.notify(),
             },
         );
+        let events = match cli {
+            Some(cli) => Subscription::join(events, cli),
+            None => events,
+        };
         (chat, events)
     }
 

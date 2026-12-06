@@ -3,8 +3,9 @@
 //!
 //! An agent says which models, modes and efforts it offers when a session
 //! starts (ACP's session options). For each installed agent whose options
-//! were never cached, or were cached more than a day ago (found at start,
-//! or installed while PilotHouse runs), one at a time,
+//! were never cached, were cached more than a day ago, or were cached
+//! through another version of its adapter (found at start, or installed
+//! while PilotHouse runs), one at a time,
 //! PilotHouse starts the agent in its own neutral folder, asks for a new
 //! session, caches what it offers (as a chat would) and stops it: no chat
 //! is made and nothing is prompted. An agent that does not answer within
@@ -92,7 +93,9 @@ pub(crate) fn start(store: Store, installed: Vec<&'static AgentSpec>, cx: &mut A
         .into_iter()
         .filter(|spec| {
             ModelLoads::state(spec.id, cx).is_none()
-                && needs_models(options::cached_at(&store, spec.id), now)
+                && (needs_models(options::cached_at(&store, spec.id), now)
+                    // Cached before an update that changed its adapter.
+                    || !options::cached_from_this(&store, spec.id))
         })
         .collect();
     run(store, due, DELAY, cx);

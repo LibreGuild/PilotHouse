@@ -38,6 +38,9 @@ impl WorkspaceScreen {
                     terminal.new_terminal_in(dir.clone(), window, cx)
                 });
             }
+            FilesPanelEvent::InstallServer { name, command } => {
+                self.run_in_terminal(&format!("Install {name}"), command, window, cx);
+            }
             FilesPanelEvent::OpenInWindow(path) => {
                 if let Err(err) = crate::file_window::open(path.clone(), cx) {
                     window.push_notification(

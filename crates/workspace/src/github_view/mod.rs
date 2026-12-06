@@ -144,6 +144,8 @@ pub struct GithubView {
     /// Each repository space's chat, and the pull request it is about (the
     /// one open in that repository's panel).
     chats: HashMap<RepoId, (Entity<ChatPanel>, Subscription)>,
+    /// The CLI form of each of those chats' sessions (see `cli_form`).
+    clis: HashMap<RepoId, (Entity<crate::cli_form::CliForm>, Subscription)>,
     attached: HashMap<RepoId, u64>,
     /// Inbox pull requests assessed (size, risk, CI, your review), and when
     /// each was last updated (assessed again only once it changes).
@@ -213,6 +215,7 @@ impl GithubView {
             page: Page::Inbox(Inbox::NeedsReview),
             panels: HashMap::new(),
             chats: HashMap::new(),
+            clis: HashMap::new(),
             attached: HashMap::new(),
             spaces: Vec::new(),
             triage: HashMap::new(),
@@ -875,6 +878,24 @@ impl GithubView {
             chat.set_history_menu(true, cx);
             chat
         });
+        // Its sessions go on in their agent's CLI too, and a review asked
+        // for while a CLI shows runs there (`agents.rs`).
+        if let Some(cli) =
+            crate::cli_form::CliForm::attach(&chat, project.id, project.path.clone(), window, cx)
+        {
+            use crate::cli_form::CliFormEvent;
+            let events = cx.subscribe(&cli, |_, _, event: &CliFormEvent, cx| match event {
+                CliFormEvent::Shown(_) | CliFormEvent::Changed => cx.notify(),
+                CliFormEvent::OpenLink {
+                    link: ph_terminal::links::Link::Url(url),
+                    ..
+                } => cx.open_url(url),
+                // The files of a pull request are read on its own page,
+                // and no Terminal tab holds a session of this chat.
+                CliFormEvent::OpenLink { .. } | CliFormEvent::ShowTerminal(_) => {}
+            });
+            self.clis.insert(id.clone(), (cli, events));
+        }
         let repo = id.clone();
         let subscription = cx.subscribe_in(
             &chat,
@@ -914,8 +935,10 @@ impl GithubView {
                     Notification::info("Run with several agents from a workspace."),
                     cx,
                 ),
-                // Terminal agents' chats belong to workspaces, not here; and
-                // this panel gives Past chats no row actions.
+                // The switch between a chat and its agent's CLI is the
+                // CLI form's (`cli_form`). An agent's sessions started
+                // outside the app belong to workspaces, not here; and this
+                // panel gives Past chats no row actions.
                 ChatPanelEvent::ShowAs(_)
                 | ChatPanelEvent::PickOutsideSession(_)
                 | ChatPanelEvent::TypeInCli(_)

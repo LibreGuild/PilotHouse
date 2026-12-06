@@ -16,6 +16,7 @@
 mod ansi;
 mod archive;
 mod audio;
+pub mod blocks;
 pub mod diff;
 mod env;
 mod font;
@@ -27,7 +28,6 @@ mod markdown;
 mod mermaid;
 mod notebook;
 mod pdf;
-pub mod rich;
 mod spreadsheet;
 mod sqlite;
 mod table;

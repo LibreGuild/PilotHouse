@@ -123,47 +123,76 @@ impl WorkspaceScreen {
 
     /// The names over the result pane and, among the workspace's other
     /// tools, those under *More*.
-    fn result_names(&self, cx: &App) -> (Vec<ResultTab>, Vec<ContextTab>) {
+    pub(super) fn result_names(&self, cx: &App) -> (Vec<ResultTab>, Vec<ContextTab>) {
         let enabled = AppState::enabled_tabs(cx);
         let on = |tab: ContextTab| enabled.contains(&tab);
         let front = self.layout.result_open.then(|| self.layout.tab());
+        // A name that was closed is not shown, unless it is in front.
+        let hidden = |tab: ResultTab| self.hidden_tabs.contains(&tab) && front != Some(tab);
         let mut names = Vec::new();
+        let mut more = Vec::new();
         let git = on(ContextTab::Changes);
         let changes =
             git && (self.is_relevant(ContextTab::Changes) || front == Some(ResultTab::Git));
-        if changes {
+        if changes && !hidden(ResultTab::Git) {
             names.push(ResultTab::Git);
         }
         if on(ContextTab::Browser) || on(ContextTab::Devices) {
-            names.push(ResultTab::Preview);
+            if hidden(ResultTab::Preview) {
+                more.push(if on(self.layout.preview) {
+                    self.layout.preview
+                } else if on(ContextTab::Browser) {
+                    ContextTab::Browser
+                } else {
+                    ContextTab::Devices
+                });
+            } else {
+                names.push(ResultTab::Preview);
+            }
         }
         if on(ContextTab::Terminal) {
-            names.push(ResultTab::Terminal);
+            if hidden(ResultTab::Terminal) {
+                more.push(ContextTab::Terminal);
+            } else {
+                names.push(ResultTab::Terminal);
+            }
         }
         // An open file shows also where the Files tool is switched off.
-        if (on(ContextTab::Files) && self.is_relevant(ContextTab::Files))
+        let files = (on(ContextTab::Files) && self.is_relevant(ContextTab::Files))
             || front == Some(ResultTab::Files)
-            || self.has_open_files(cx)
-        {
+            || self.has_open_files(cx);
+        if files && !hidden(ResultTab::Files) {
             names.push(ResultTab::Files);
+        } else if files && on(ContextTab::Files) {
+            more.push(ContextTab::Files);
         }
-        let mut more = Vec::new();
+        // The other tools that were opened keep their name, in the order
+        // they were opened, until they are closed; the one in front has
+        // one in any case.
+        for tool in &self.kept_tools {
+            if on(*tool) && *tool != ContextTab::Logcat {
+                names.push(ResultTab::Other(*tool));
+            }
+        }
+        if let Some(other @ ResultTab::Other(_)) = front
+            && !names.contains(&other)
+        {
+            names.push(other);
+        }
         for tab in enabled {
             match ResultTab::of(tab) {
-                // The one in front has a name of its own, beside the four.
-                other @ ResultTab::Other(_) if front == Some(other) => names.push(other),
                 // Logcat's place is under the phone's screen (Preview →
                 // Phone), whose drawer gives it the whole pane: it is not
                 // also in the list of tools.
                 ResultTab::Other(ContextTab::Logcat) => {}
-                ResultTab::Other(_) => more.push(tab),
+                other @ ResultTab::Other(_) if !names.contains(&other) => more.push(tab),
                 _ => {}
             }
         }
         // Git without a repository (as far as was seen when the folders
-        // were looked at) has no name, but is not out of reach: a folder
-        // may have become one since.
-        if git && !changes {
+        // were looked at), or closed, has no name, but is not out of
+        // reach: a folder may have become a repository since.
+        if git && !names.contains(&ResultTab::Git) {
             more.push(ContextTab::Changes);
         }
         // Those the workspace has a use for lead the menu.
@@ -171,8 +200,6 @@ impl WorkspaceScreen {
         (names, more)
     }
 
-    /// The row over the result pane: what it can show, and what the tool
-    /// in front adds (the browser or a phone; the tree beside the editor).
     fn render_result_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let space = cx.entity();
         let (names, more) = self.result_names(cx);
@@ -182,13 +209,15 @@ impl WorkspaceScreen {
             .get(&self.git_folder)
             .map(|changes| changes.read(cx).change_count())
             .unwrap_or_default();
+        // Any name can be closed (the cross on it), but the last.
+        let closes = names.len() > 1;
         let tabs = names.into_iter().map(|tab| {
-            let space = space.clone();
+            let (space, closing) = (space.clone(), space.clone());
             let label = match tab {
                 ResultTab::Git if changes > 0 => format!("{} {changes}", tab.label()),
                 _ => tab.label().to_string(),
             };
-            ph_ui::PillTab::new(
+            let pill = ph_ui::PillTab::new(
                 format!("context-tab-{}", tab.key()),
                 label,
                 move |window, cx| {
@@ -197,7 +226,13 @@ impl WorkspaceScreen {
             )
             .name(tab.label())
             .icon(Icon::new(tab.icon()))
-            .selected(tab == front)
+            .selected(tab == front);
+            if !closes {
+                return pill;
+            }
+            pill.on_close(move |window, cx| {
+                closing.update(cx, |space, cx| space.close_result_tab(tab, window, cx))
+            })
         });
         let tabs: Vec<ph_ui::PillTab> = tabs.collect();
         let more_menu = (!more.is_empty()).then(|| {

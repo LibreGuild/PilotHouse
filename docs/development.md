@@ -22,6 +22,13 @@ Use a throwaway profile instead of your real data:
 PILOTHOUSE_DATA_DIR=/tmp/ph-profile cargo dev
 ```
 
+An empty profile shows little. To look at the app with something in it (two workspaces with Git history and changes not committed, chats with what was said, a finished review with findings, to-dos; no agent runs):
+
+```sh
+cargo run -p ph-store --example demo_profile -- /tmp/ph-demo
+PILOTHOUSE_DATA_DIR=/tmp/ph-demo/profile PILOTHOUSE_NO_TOUR=1 cargo dev
+```
+
 Logs go to stderr; `RUST_LOG=ph_agent=debug cargo dev` shows agent stderr too.
 
 ## Saving disk space

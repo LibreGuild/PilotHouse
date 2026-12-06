@@ -377,7 +377,14 @@ fn model_row(
                 .flex_1()
                 .min_w_0()
                 .gap_1p5()
-                .child(div().flex_none().child(name))
+                // A model with a note keeps its whole name, the note is cut
+                // short. One without (the agent knows it only by its id,
+                // which can be long) is cut short itself, inside the row.
+                .child(if description.is_some() {
+                    div().flex_none().child(name)
+                } else {
+                    div().min_w_0().truncate().child(name)
+                })
                 .children(description.map(|text| {
                     div()
                         .min_w_0()

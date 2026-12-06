@@ -21,7 +21,9 @@
 //!
 //! This is about the CLI on the user's `PATH`: what a session's CLI form
 //! runs. A chat runs on the adapter this version of the app was built
-//! with, which a CLI's update does not change.
+//! with, which a CLI's update does not change; except Codex's, whose
+//! adapter is given the user's own Codex to run when that is the newer
+//! one (`ph_agent::codex`), so its chats follow the CLI's update too.
 
 use std::time::Duration;
 

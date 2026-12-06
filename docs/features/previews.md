@@ -8,7 +8,7 @@ A text file of one of these kinds has a switch in its toolbar between its **Sour
 
 | Kind | Files | Opens as | The preview |
 |---|---|---|---|
-| Markdown | `.md`, `.markdown`, `.mdx` | Rich | GitHub-flavored Markdown with Mermaid diagrams drawn in place (hover one to zoom it, fit it, open it large or copy its source), images (beside the document, or on the web over HTTPS), tables, tasks; links to files open them in the editor, web and mail links in the browser, and other links nothing (see the rich editor below) |
+| Markdown | `.md`, `.markdown`, `.mdx` | Preview | GitHub-flavored Markdown with Mermaid diagrams drawn in place (hover one to zoom it, fit it, open it large or copy its source), images (beside the document, or on the web over HTTPS), tables, tasks; links to files open them in the editor, web and mail links in the browser, and other links nothing (see Markdown below) |
 | Mermaid | `.mmd`, `.mermaid` | Split | The diagram, zoomable (`mermaid-rs-renderer`, pure Rust, 23 diagram types) |
 | SVG | `.svg` | Split | The drawing, zoomable |
 | JSON | `.json`, `.jsonc`, `.json5`, `.geojson`… | Source | A tree: fold levels, pick a value to see its path (`$.a.b[0]`), copy the path or the value. **Format** and **Minify** reflow strict JSON without touching keys' order or numbers' spelling |
@@ -39,27 +39,17 @@ Opened with their viewer; **Open in Default App** in the toolbar hands the file 
 - **Fonts** (`.ttf`, `.otf`, `.ttc`): the family at six sizes, its characters, and what it says about itself (`font.rs`). A family the system already has is shown in the installed font; the file is added to the app's fonts only otherwise.
 - **Anything else binary**: a hex view, sixteen bytes a row, and what the first bytes say it is (ELF, Mach-O, PE, ZIP, SQLite…; `hex.rs`). Files over 32 MB show their start.
 
-## The rich Markdown editor
+## Markdown
 
-Markdown opens in **Rich**: the document as formatted text, edited a block at a time, like Notion (`rich/`). Every block shows formatted until **double-clicked** (an empty one opens with a click): a click or a drag only selects, so text can be read and copied without editing it. The block being edited shows its text in the block's own look (a heading stays large and bold, code stays code), and a Mermaid block draws its diagram under the text as it is typed.
+Markdown opens in **Preview**, to read: the document rendered, where any of it is selected by dragging and copied. **Source** is its text, to write it; **Split** the text with the rendering beside it, following as it is typed (**Preview | Source | Split** over the file; the view picked last opens the next file). ⌘F in Preview goes to Source, where the text is searched.
 
-What a Markdown file can ask of the app is limited: pictures on the web are not loaded (they show as a link), text that nests more than 32 levels deep or that the parser cannot read is shown as plain text with a note, and a table draws its first 200 rows and 40 columns (the rest is edited as Markdown). In the data tree (JSON, YAML, TOML) *Expand all* stops at 100,000 rows.
+- **A long document stays quick** (`markdown.rs`). Past 64 KB it is cut into its blocks off the UI thread (`blocks.rs`: a list or a quote stays one piece, and a piece that uses `[text][label]` links or footnotes gets their definitions) and shown as a list that lays out only the blocks in view; when the text changes, only the blocks that changed are measured again. A selection there stays within a block; in a shorter document it runs across the whole text.
+- **Mermaid diagrams** are drawn off the UI thread, once, and kept (`mermaid.rs`).
+- **Copying** selected text gives what is read as plain text, and the same as HTML, so it pastes into a wiki, a mail or a document with its headings, tables, lists and code (`ph_ui::rich_copy`; macOS and Windows). Chat replies copy the same way.
+- **What a Markdown file can ask of the app is limited**: pictures on the web are not loaded (they show as a link), and text that nests more than 32 levels deep or that the parser cannot read is shown as plain text with a note. In the data tree (JSON, YAML, TOML) *Expand all* stops at 100,000 rows.
+- In **Source**, Enter at the end of a list item starts the next one (`- `, `3. `, `- [ ] `), and in an empty one ends the list.
 
-- **Copying** selected text gives the Markdown it shows (`rich/copy.rs`): `Some **bold** words`, not "Some bold words". The clipboard also gets it as HTML, so it pastes into a wiki, a mail or a document with its headings, tables, lists and code (`ph_ui::rich_copy`; macOS and Windows). The Preview view and chat replies copy the same way, their plain text being what is read (a table's cells apart by tabs). Formatting the selection cuts through (half a bold run, part of a link) comes whole; a whole heading, list item or quote brings its marker; a selection across table cells copies the table.
-- **Tables** are a grid (`rich/table.rs`). Double-click a cell to change it; Tab and Shift+Tab move along the row, Enter goes down, Escape ends. The **+** on the table's right edge adds a column, the one under it a row; a cell's right-click menu inserts rows and columns either side, deletes them, or opens the table as Markdown. A changed table is written back neatly: columns padded to line up, `|` in a cell escaped, each column's alignment kept.
-
-- **Enter** starts a new block (the next item, in a list; an empty item leaves the list); **Shift+Enter** a new line in the block. **Backspace** at the start turns a heading, item or quote back into text, or joins a paragraph to the one above. **↑/↓** at the edges move between blocks. **Esc** stops editing.
-- **Markdown shortcuts** at the start of a paragraph make their block: `# `, `## `, `### `, `- `, `1. `, `[] `, `> `, ```` ``` ```` and `---`.
-- **`/`** opens a menu of blocks (text, headings, lists, to-dos, quote, code, Mermaid diagram, table, divider), filtered as you type; ↑/↓ and Enter pick. The **+** beside a block adds one below with the menu open.
-- **Tab** and **Shift+Tab** move a list item in and out. Tick boxes tick with a click (or ⌘Enter while editing the item).
-- **⌘B**, **⌘I**, **⌘E** and **⌘K** wrap the selection in bold, italic, code or a link; the toolbar does the same, and turns the block into another kind.
-- **Drag** a block by its handle to move it.
-- **Paste an image** (⌘V) to save it beside the document, in `images/`, and show it in a block below.
-- **Undo** (⌘Z) undoes typing in the block first, then changes to the blocks themselves (⌘⇧Z redoes).
-
-The Markdown text stays the truth (`rich/blocks.rs`): a block keeps the exact text it was read from until it is edited, and the whitespace between blocks is kept too, so editing one paragraph changes only that paragraph in the file. HTML, front matter and other Markdown without a block of its own are edited as Markdown, in place. Edits reach the file's text a quarter of a second after typing pauses, and at once on ⌘S.
-
-In the **Source** view, Enter at the end of a list item starts the next one (`- `, `3. `, `- [ ] `), and in an empty one ends the list.
+There was a fourth view until 0.8.2, *Rich*: the document edited as formatted text, a block at a time. It is gone: reading is Preview's, and writing Markdown is done in its text.
 
 ## Size
 

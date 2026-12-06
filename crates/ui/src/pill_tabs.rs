@@ -11,7 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 /// What a tab does when it is pressed.
@@ -27,6 +27,9 @@ pub struct PillTab {
     icon: Option<Icon>,
     selected: bool,
     on_click: OnClick,
+    /// Closes the tab, for one that can be: a cross shows on it when it is
+    /// pointed at.
+    on_close: Option<OnClick>,
 }
 
 impl PillTab {
@@ -43,6 +46,7 @@ impl PillTab {
             icon: None,
             selected: false,
             on_click: Rc::new(on_click),
+            on_close: None,
         }
     }
 
@@ -60,6 +64,13 @@ impl PillTab {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Makes the tab one that can be closed: pointed at, it shows a cross
+    /// over its end, which does `on_close`.
+    pub fn on_close(mut self, on_close: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(on_close));
         self
     }
 
@@ -116,8 +127,43 @@ impl RenderOnce for PillTabs {
             .children(self.tabs.into_iter().map(|tab| {
                 let folded = fold && !tab.selected && tab.icon.is_some();
                 let (name, on_click) = (tab.name.clone(), tab.on_click.clone());
+                // The cross lies over the tab's end and shows only while
+                // the tab is pointed at: no tab is wider for having one.
+                let group = SharedString::from(format!("pill-tab-{}", tab.id));
+                let close = tab.on_close.clone().map(|on_close| {
+                    let label = format!("Close {}", tab.name);
+                    div()
+                        .id(SharedString::from(format!("{}-close", tab.id)))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        // Over the tab's own padding, and a little past
+                        // its edge: the name under it stays readable.
+                        .right(gpui_kit::px(-5.))
+                        .flex()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .bg(theme.secondary)
+                        .text_color(theme.muted_foreground)
+                        .hover(|style| style.text_color(theme.foreground))
+                        .invisible()
+                        .group_hover(group.clone(), |style| style.visible())
+                        .role(gpui_kit::accesskit::Role::Button)
+                        .aria_label(label.clone())
+                        .child(Icon::new(gpui_kit::component::IconName::Close).xsmall())
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                .build(window, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_close(window, cx)
+                        })
+                });
                 h_flex()
                     .id(tab.id)
+                    .group(group)
+                    .relative()
                     .flex_none()
                     .gap_1p5()
                     .px_2p5()
@@ -153,6 +199,7 @@ impl RenderOnce for PillTabs {
                                 .build(window, cx)
                         })
                     })
+                    .children(close)
                     .test_support()
             }))
     }
