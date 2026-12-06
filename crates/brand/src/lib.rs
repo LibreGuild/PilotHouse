@@ -57,10 +57,14 @@ pub enum Feature {
     /// The cards that say what the app has: shown once after an install, and
     /// after an update that added some (the new ones).
     Tour,
+    /// The companion: a small pixel-art character in a corner of the
+    /// screen, over every app, that shows when agents work and says when
+    /// one needs the user or is done.
+    Companion,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 22] = [
+    pub const ALL: [Feature; 23] = [
         Feature::Files,
         Feature::Changes,
         Feature::Pulls,
@@ -83,6 +87,7 @@ impl Feature {
         Feature::Explanations,
         Feature::Artifacts,
         Feature::Tour,
+        Feature::Companion,
     ];
 
     /// Its key in `[features]`.
@@ -110,6 +115,7 @@ impl Feature {
             Feature::Explanations => "explanations",
             Feature::Artifacts => "artifacts",
             Feature::Tour => "tour",
+            Feature::Companion => "companion",
         }
     }
 }

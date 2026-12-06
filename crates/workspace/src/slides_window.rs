@@ -179,6 +179,25 @@ fn open_made(made: gpui_kit::Task<Result<Artifact>>, window: &mut Window, cx: &m
     .detach();
 }
 
+/// Closes the window of deck `id`, if it has one open (it is being
+/// deleted). Now, or when the window that asked is done with its own turn.
+pub(crate) fn close(id: &str, cx: &mut App) {
+    let Some(handle) = cx
+        .try_global::<DeckWindows>()
+        .and_then(|windows| windows.open.get(id).copied())
+    else {
+        return;
+    };
+    if handle
+        .update(cx, |_, window, _| window.remove_window())
+        .is_err()
+    {
+        cx.defer(move |cx| {
+            _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+}
+
 /// Opens the deck `artifact` in its window, or brings that window forward.
 pub(crate) fn open(artifact: &Artifact, cx: &mut App) -> Result<()> {
     let id = artifact.id().to_string();
@@ -441,6 +460,9 @@ impl DeckWindow {
         let title = artifact.manifest.title.clone();
         let (space, name, folder) = (project.id, project.name.clone(), project.path.clone());
         let chat = cx.new(|cx| ChatPanel::new(store.clone(), project, window, cx));
+        // Its sessions go on in their agent's CLI too, as a workspace's do.
+        let cli =
+            crate::cli_form::CliForm::attach_quietly(&chat, space, folder.clone(), window, cx);
         let instructions: Instructions = {
             let (id, deck) = (id.clone(), artifact.folder.clone());
             Rc::new(move |cx: &App| {
@@ -520,6 +542,10 @@ impl DeckWindow {
                 _ => cx.notify(),
             },
         );
+        let events = match cli {
+            Some(cli) => Subscription::join(events, cli),
+            None => events,
+        };
         (chat, events)
     }
 

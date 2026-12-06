@@ -754,10 +754,10 @@ impl DevicesPanel {
         // ⋯ and the button that stops mirroring.
         const BESIDE_TOOLS: f32 = 16. + 104. + 3. * 28. + 18. + 2. * 28. + 12.;
         let (width, probe) = ph_ui::measure::width_of("device-toolbar", window, cx);
-        let slow = self
-            .screen
-            .as_ref()
-            .and_then(|screen| slow_stream_note(screen.read(cx).mode()));
+        let slow = self.screen.as_ref().and_then(|screen| {
+            let screen = screen.read(cx);
+            slow_stream_note(screen.mode(), screen.fallback_reason())
+        });
         let needed = BESIDE_TOOLS
             + self.tools.read(cx).width(false, cx)
             + if slow.is_some() { 28. } else { 0. };
@@ -858,7 +858,7 @@ impl DevicesPanel {
                             .ghost()
                             .small()
                             .icon(Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning))
-                            .tooltip(ph_ui::tip(note))
+                            .tooltip(ph_ui::tip(note.clone()))
                             .accessibility_label(note),
                     )
                 })
@@ -1769,16 +1769,23 @@ fn fit_name(name: &SharedString, room: f32) -> (SharedString, bool) {
     (format!("{}…", kept.trim_end()).into(), true)
 }
 
-fn slow_stream_note(mode: StreamMode) -> Option<&'static str> {
-    match mode {
-        StreamMode::Connecting | StreamMode::Video => None,
-        StreamMode::RawFrames => Some(
-            "This computer has no H.264 decoder, so the phone sends whole frames: it is slower to use while mirrored.",
-        ),
-        StreamMode::Snapshots => {
-            Some("This device streams no video: its screen is shown in snapshots, a few a second.")
+/// Why the picture is slow, when it does not come as video; with what
+/// the device answered when it was asked for video, so it can be told to
+/// whoever looks into it.
+fn slow_stream_note(mode: StreamMode, why: Option<String>) -> Option<SharedString> {
+    let note = match mode {
+        StreamMode::Connecting | StreamMode::Video => return None,
+        StreamMode::RawFrames => {
+            "This computer has no H.264 decoder, so the phone sends whole frames: it is slower to use while mirrored."
         }
-    }
+        StreamMode::Snapshots => {
+            "This device streams no video: its screen is shown in snapshots, with rests that leave it usable."
+        }
+    };
+    Some(match why.filter(|_| mode == StreamMode::Snapshots) {
+        Some(why) => format!("{note} ({why})").into(),
+        None => note.into(),
+    })
 }
 
 fn loading(text: String, cx: &App) -> AnyElement {
@@ -1843,6 +1850,24 @@ impl Render for DevicesPanel {
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    #[test]
+    fn a_slow_stream_says_what_the_device_answered() {
+        assert_eq!(
+            slow_stream_note(StreamMode::Video, Some("why".into())),
+            None
+        );
+        assert_eq!(slow_stream_note(StreamMode::Connecting, None), None);
+        let note = slow_stream_note(
+            StreamMode::Snapshots,
+            Some("the screen server stopped: ERROR: no encoder".into()),
+        )
+        .unwrap();
+        assert!(note.starts_with("This device streams no video"));
+        assert!(note.ends_with("(the screen server stopped: ERROR: no encoder)"));
+        let plain = slow_stream_note(StreamMode::Snapshots, None).unwrap();
+        assert!(plain.ends_with("usable."));
+    }
 
     #[test]
     fn a_long_device_name_is_cut_to_the_room_there_is() {

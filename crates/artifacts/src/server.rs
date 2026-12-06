@@ -104,6 +104,12 @@ pub trait Kind: Send + Sync {
     /// `/_artifact/<kind>/`. `None` leaves the request to the artifact's
     /// files and to the calls every artifact has.
     fn respond(&self, visit: &Visit<'_>) -> Option<Response>;
+
+    /// Lets go of what is held open in artifact `id`'s folder (a watcher of
+    /// its files): the folder is about to move or go, and Windows moves no
+    /// folder a program holds a handle in. Taken up again at the next
+    /// request.
+    fn let_go(&self, _id: &str) {}
 }
 
 /// One request to an artifact of a kind.
@@ -372,6 +378,21 @@ impl Server {
     /// The ids being served.
     pub fn served(&self) -> Vec<String> {
         self.sites().keys().cloned().collect()
+    }
+
+    /// Has every kind let go of what it holds in `id`'s folder (see
+    /// [`Kind::let_go`]).
+    pub fn let_go(&self, id: &str) {
+        let kinds: Vec<Arc<dyn Kind>> = self
+            .kinds
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for kind in kinds {
+            kind.let_go(id);
+        }
     }
 
     /// Stops serving `id` (it was deleted).

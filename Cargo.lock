@@ -6587,7 +6587,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "ph-agent"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "agent-client-protocol-schema",
  "anyhow",
@@ -6619,7 +6619,7 @@ dependencies = [
 
 [[package]]
 name = "ph-agy"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "agent-client-protocol-schema",
  "anyhow",
@@ -6630,7 +6630,7 @@ dependencies = [
 
 [[package]]
 name = "ph-artifacts"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -6651,7 +6651,7 @@ dependencies = [
 
 [[package]]
 name = "ph-boards"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "dunce",
@@ -6669,7 +6669,7 @@ dependencies = [
 
 [[package]]
 name = "ph-brand"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "toml 1.1.8+spec-1.1.0",
@@ -6677,7 +6677,7 @@ dependencies = [
 
 [[package]]
 name = "ph-browser"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6701,7 +6701,7 @@ dependencies = [
 
 [[package]]
 name = "ph-changes"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6714,8 +6714,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ph-companion"
+version = "0.8.2"
+dependencies = [
+ "anyhow",
+ "gpui-kit",
+ "ph-brand",
+ "ph-store",
+ "ph-ui",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "ph-control"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6731,7 +6745,7 @@ dependencies = [
 
 [[package]]
 name = "ph-custom"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "gpui-kit",
  "ph-store",
@@ -6741,7 +6755,7 @@ dependencies = [
 
 [[package]]
 name = "ph-devices"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6762,14 +6776,14 @@ dependencies = [
 
 [[package]]
 name = "ph-env"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "ph-explain"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6784,7 +6798,7 @@ dependencies = [
 
 [[package]]
 name = "ph-files"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6812,7 +6826,7 @@ dependencies = [
 
 [[package]]
 name = "ph-git"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "ph-env",
@@ -6822,7 +6836,7 @@ dependencies = [
 
 [[package]]
 name = "ph-github"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6836,7 +6850,7 @@ dependencies = [
 
 [[package]]
 name = "ph-lsp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "futures",
@@ -6850,7 +6864,7 @@ dependencies = [
 
 [[package]]
 name = "ph-mcp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "ph-brand",
@@ -6860,7 +6874,7 @@ dependencies = [
 
 [[package]]
 name = "ph-media"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6873,7 +6887,7 @@ dependencies = [
 
 [[package]]
 name = "ph-preview"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6912,7 +6926,7 @@ dependencies = [
 
 [[package]]
 name = "ph-pulls"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6933,7 +6947,7 @@ dependencies = [
 
 [[package]]
 name = "ph-remote"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6949,7 +6963,7 @@ dependencies = [
 
 [[package]]
 name = "ph-review"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6965,7 +6979,7 @@ dependencies = [
 
 [[package]]
 name = "ph-runs"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6983,7 +6997,7 @@ dependencies = [
 
 [[package]]
 name = "ph-slides"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7007,7 +7021,7 @@ dependencies = [
 
 [[package]]
 name = "ph-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -7024,7 +7038,7 @@ dependencies = [
 
 [[package]]
 name = "ph-studio"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7057,7 +7071,7 @@ dependencies = [
 
 [[package]]
 name = "ph-terminal"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7077,7 +7091,7 @@ dependencies = [
 
 [[package]]
 name = "ph-theme"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -7089,7 +7103,7 @@ dependencies = [
 
 [[package]]
 name = "ph-ui"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7106,7 +7120,7 @@ dependencies = [
 
 [[package]]
 name = "ph-uitest"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7125,7 +7139,7 @@ dependencies = [
 
 [[package]]
 name = "ph-utils"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7163,7 +7177,7 @@ dependencies = [
 
 [[package]]
 name = "ph-webview"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -7183,7 +7197,7 @@ dependencies = [
 
 [[package]]
 name = "ph-workspace"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7202,6 +7216,7 @@ dependencies = [
  "ph-brand",
  "ph-browser",
  "ph-changes",
+ "ph-companion",
  "ph-control",
  "ph-custom",
  "ph-devices",
@@ -7388,7 +7403,7 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pilothouse"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "embed-resource",

@@ -347,7 +347,12 @@ impl StudioWindow {
                 instructions,
                 starters,
             } = setup;
+            let (space, folder) = (project.id, project.path.clone());
             let chat = cx.new(|cx| ChatPanel::new(store.clone(), project, window, cx));
+            // Its sessions go on in their agent's CLI too.
+            subscriptions.extend(crate::cli_form::CliForm::attach_quietly(
+                &chat, space, folder, window, cx,
+            ));
             let context = ChatContext {
                 title,
                 subtitle,

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use ph_media::Frame;
 
-use super::nal_type;
+use super::{IDR_SLICE, first_number, nal_type};
 
 /// The parameter sets' NAL unit types.
 const SPS: u8 = 7;
@@ -142,8 +142,18 @@ const NUMBER_SINT32: isize = 3;
 const BLOCK_ASSURE_MEMORY: u32 = 1;
 const LOCK_READ_ONLY: u64 = 1;
 
-/// Pictures the decoder hands back, through its callback.
-type Out = Mutex<Option<Frame>>;
+/// VideoToolbox's `kVTInvalidSessionErr`: the session is gone (the
+/// computer slept, its graphics changed) and decodes nothing more.
+const INVALID_SESSION: OSStatus = -12903;
+
+/// What the decoder's callback leaves: the picture, or why there is none.
+#[derive(Default)]
+struct Decoded {
+    frame: Option<Frame>,
+    status: OSStatus,
+}
+
+type Out = Mutex<Decoded>;
 
 /// A decoding session for one set of parameter sets.
 struct Session {
@@ -164,8 +174,13 @@ impl Drop for Session {
 
 pub struct Decoder {
     sps: Vec<u8>,
-    pps: Vec<u8>,
+    /// The picture parameter sets by their ids: most encoders have one,
+    /// some several, and a slice names the one it was made with.
+    pps: Vec<(u32, Vec<u8>)>,
     session: Option<Session>,
+    /// The session was lost: the pictures that follow build on ones it
+    /// held, and nothing can be made of them before the next key picture.
+    lost: bool,
     /// Boxed so its address, given to VideoToolbox, stays put.
     out: Box<Out>,
 }
@@ -176,7 +191,8 @@ impl Decoder {
             sps: Vec::new(),
             pps: Vec::new(),
             session: None,
-            out: Box::new(Mutex::new(None)),
+            lost: false,
+            out: Box::default(),
         })
     }
 
@@ -190,11 +206,21 @@ impl Decoder {
                     self.sps = nal.clone();
                     self.session = None;
                 }
-                PPS if *nal != self.pps => {
-                    self.pps = nal.clone();
-                    self.session = None;
+                SPS => {}
+                PPS => {
+                    let id = first_number(nal).unwrap_or(0);
+                    match self.pps.iter_mut().find(|(known, _)| *known == id) {
+                        Some((_, known)) if *known == *nal => {}
+                        Some((_, known)) => {
+                            *known = nal.clone();
+                            self.session = None;
+                        }
+                        None => {
+                            self.pps.push((id, nal.clone()));
+                            self.session = None;
+                        }
+                    }
                 }
-                SPS | PPS => {}
                 _ => {
                     // AVCC: each NAL unit after its length.
                     avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -204,6 +230,12 @@ impl Decoder {
         }
         if avcc.is_empty() || self.sps.is_empty() || self.pps.is_empty() {
             return Ok(None);
+        }
+        if self.lost {
+            if !nals.iter().any(|nal| nal_type(nal) == IDR_SLICE) {
+                return Ok(None);
+            }
+            self.lost = false;
         }
         if self.session.is_none() {
             self.session = Some(self.open()?);
@@ -259,9 +291,23 @@ impl Decoder {
             );
             VTDecompressionSessionWaitForAsynchronousFrames(session.session.as_ptr());
             CFRelease(sample);
-            check(status, "decoding")?;
+            let decoded = self
+                .out
+                .lock()
+                .map(|mut out| std::mem::take(&mut *out))
+                .unwrap_or_default();
+            // The call's own answer, else the callback's: a picture that
+            // could not be decoded is said, not passed over in silence.
+            let status = if status != 0 { status } else { decoded.status };
+            if status == INVALID_SESSION {
+                self.session = None;
+                self.lost = true;
+            }
+            if decoded.frame.is_none() {
+                check(status, "decoding")?;
+            }
+            Ok(decoded.frame)
         }
-        Ok(self.out.lock().ok().and_then(|mut out| out.take()))
     }
 
     /// A session for the current parameter sets.
@@ -269,13 +315,14 @@ impl Decoder {
         // SAFETY: Core Media, Core Video and VideoToolbox as documented;
         // every object made here is released here or by `Session`.
         unsafe {
-            let sets = [self.sps.as_ptr(), self.pps.as_ptr()];
-            let sizes = [self.sps.len(), self.pps.len()];
+            let all = || std::iter::once(&self.sps).chain(self.pps.iter().map(|(_, pps)| pps));
+            let sets: Vec<*const u8> = all().map(|set| set.as_ptr()).collect();
+            let sizes: Vec<usize> = all().map(|set| set.len()).collect();
             let mut format = ptr::null_mut();
             check(
                 CMVideoFormatDescriptionCreateFromH264ParameterSets(
                     ptr::null(),
-                    2,
+                    sets.len(),
                     sets.as_ptr(),
                     sizes.as_ptr(),
                     4,
@@ -340,14 +387,20 @@ unsafe extern "C" fn decoded(
     _: CMTime,
     _: CMTime,
 ) {
-    if status != 0 || image.is_null() || refcon.is_null() {
+    if refcon.is_null() {
         return;
     }
     // SAFETY: `refcon` is the decoder's `Out`, alive while it decodes;
     // `image` is a locked BGRA pixel buffer for the copy.
     unsafe {
         let out = &*(refcon as *const Out);
-        if CVPixelBufferLockBaseAddress(image, LOCK_READ_ONLY) != 0 {
+        if status != 0 {
+            if let Ok(mut out) = out.lock() {
+                out.status = status;
+            }
+            return;
+        }
+        if image.is_null() || CVPixelBufferLockBaseAddress(image, LOCK_READ_ONLY) != 0 {
             return;
         }
         let (width, height) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
@@ -362,7 +415,7 @@ unsafe extern "C" fn decoded(
                 pixels.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), row));
             }
             if let Ok(mut out) = out.lock() {
-                *out = Some(Frame::from_bgra(width as u32, height as u32, pixels));
+                out.frame = Some(Frame::from_bgra(width as u32, height as u32, pixels));
             }
         }
         CVPixelBufferUnlockBaseAddress(image, LOCK_READ_ONLY);

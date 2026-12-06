@@ -75,6 +75,12 @@ pub enum FilesPanelEvent {
     RemoveFolder(PathBuf),
     /// Open a terminal in this folder.
     OpenInTerminal(PathBuf),
+    /// Install this language server: run its install command in a
+    /// terminal, where it is seen to run.
+    InstallServer {
+        name: &'static str,
+        command: &'static str,
+    },
     /// Open this file in a window of its own.
     OpenInWindow(PathBuf),
     /// Attach this file (a tree path) to the chat's next message.
@@ -460,6 +466,9 @@ impl FilesPanel {
                         crate::file_view::FileViewEvent::Jumped(line) => {
                             let path = view.read(cx).relative_path().to_string();
                             this.remember(path, *line);
+                        }
+                        crate::file_view::FileViewEvent::InstallServer { name, command } => {
+                            cx.emit(FilesPanelEvent::InstallServer { name, command })
                         }
                     },
                 );

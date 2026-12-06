@@ -280,6 +280,7 @@ mod tests {
                     show: Rc::new(|_, _, _| Task::ready(Ok(Vec::new()))),
                     open_in_workspace: Rc::new(|_, _, _, _| {}),
                     trash: |_| Ok(()),
+                    letting_go: |_, _| {},
                     renamed: |_, _, _| {},
                     kinds: Vec::new(),
                 },

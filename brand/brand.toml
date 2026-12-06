@@ -44,7 +44,8 @@ keychain = "PilotHouse"
 #   artifacts (web pages agents make, kept in the Documents
 #   folder and served from this computer, which their owner can share with
 #   people on the same network: the Artifacts place, and the agents'
-#   artifact_ tools)
+#   artifact_ tools), companion (a pixel-art character in a corner of the
+#   screen that shows when agents work and says when one needs you)
 
 [links]
 # The project's page (Settings → About).

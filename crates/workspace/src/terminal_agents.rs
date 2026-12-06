@@ -75,6 +75,11 @@ pub(crate) struct TerminalAgent {
     /// how many times in vain: each look waits twice as long as the last.
     looked_at: i64,
     looks: u32,
+    /// The state (its `updated_at`) at which what it said was last read
+    /// for a review's answer, and how many times its session file was not
+    /// there to read yet (see [`read_reviews`]).
+    review_read: i64,
+    review_tries: u32,
 }
 
 /// How often a working agent's chat is marked active in the store (its
@@ -464,6 +469,8 @@ pub(crate) fn sync(cx: &mut App) {
                         saved: Saved::default(),
                         looked_at: 0,
                         looks: 0,
+                        review_read: 0,
+                        review_tries: 0,
                     })
                 }
             }
@@ -506,6 +513,166 @@ pub(crate) fn sync(cx: &mut App) {
     }
     remember(cx);
     find_sessions(cx);
+    read_reviews(cx);
+}
+
+/// A review asked of an agent in its CLI (the pull request's page, or the
+/// Git tab, with the chat showing a CLI) answers there: once the agent is
+/// done with a turn, what it said is read for the review's answer, as a
+/// chat's reply is when its turn ends. Read once for each time it comes to
+/// rest; a reply without the answer leaves the review open for the next.
+fn read_reviews(cx: &mut App) {
+    /// An agent may still be writing its turn down when it says it is
+    /// done, and one without hooks is only known by its files once they
+    /// were looked for: read again each second, this many times, while
+    /// the answer is not there.
+    const TRIES: u32 = 30;
+    /// In `review_read`: read again at the next look, though nothing
+    /// changed.
+    const AGAIN: i64 = -1;
+    let due = |agent: &TerminalAgent| {
+        agent.session.is_some()
+            && matches!(agent.state, ChatState::Done | ChatState::Idle)
+            && agent.review_read != agent.updated_at
+    };
+    if !TerminalAgents::list(cx).iter().any(due) {
+        return;
+    }
+    let store = crate::AppState::store(cx).clone();
+    let mut asked = Vec::new();
+    for agent in &mut cx.default_global::<TerminalAgents>().agents {
+        if !due(agent) {
+            continue;
+        }
+        // It came to rest anew (not a second look at the same rest): the
+        // looks start over.
+        if agent.review_read != AGAIN {
+            agent.review_tries = 0;
+        }
+        agent.review_read = agent.updated_at;
+        if let Some(session) = agent.session {
+            asked.push((
+                agent.pane.clone(),
+                session,
+                agent.agent,
+                agent.session_id.clone(),
+                agent.transcript.clone(),
+            ));
+        }
+    }
+    for (pane, session, agent, cli, transcript) in asked {
+        let store = store.clone();
+        cx.spawn(async move |cx| {
+            // `None`: no review waits for this session's answer.
+            // `Some(None)`: one does, and the answer is not there (yet).
+            let read = cx
+                .background_spawn(async move {
+                    let row = store.session(session).ok().flatten()?;
+                    let review = open_review(&store, session)?;
+                    let said = session_file_of(&store, &row, agent.id, cli, transcript)
+                        .zip(ph_agent::cli_transcript::Format::of(agent.id))
+                        .map(|(path, format)| ph_agent::cli_transcript::said(format, &path));
+                    Some(
+                        said.and_then(|said| {
+                            answer_review(&store, &row, &review, agent.name, &said)
+                        }),
+                    )
+                })
+                .await;
+            cx.update(|cx| match read {
+                Some(Some(review)) => ph_agent::review_rounds::ReviewRounds::recorded(review, cx),
+                Some(None) => {
+                    if let Some(agent) = cx
+                        .default_global::<TerminalAgents>()
+                        .agents
+                        .iter_mut()
+                        .find(|agent| agent.pane == pane)
+                        && agent.review_tries < TRIES
+                        && agent.review_read == agent.updated_at
+                    {
+                        agent.review_tries += 1;
+                        agent.review_read = AGAIN;
+                    }
+                }
+                None => {}
+            });
+        })
+        .detach();
+    }
+}
+
+/// The review run chat `session` is to answer, while it has not: a round
+/// of a pull request's (or of one's own changes), or a walkthrough.
+fn open_review(store: &ph_store::Store, session: SessionId) -> Option<ph_store::reviews::PrReview> {
+    store
+        .pr_review_for_session(session)
+        .ok()
+        .flatten()
+        .filter(|review| !review.finished)
+}
+
+/// The session file of the agent's own session chat `row` shows as: the
+/// one its hooks named, else found by its id among the agent's sessions in
+/// its folder (where its account keeps them). Reads the agent's files.
+fn session_file_of(
+    store: &ph_store::Store,
+    row: &ph_store::sessions::Session,
+    agent: &'static str,
+    cli: Option<String>,
+    transcript: Option<PathBuf>,
+) -> Option<PathBuf> {
+    transcript.or_else(|| {
+        let environment = ph_agent::profiles::Profiles::load(store)
+            .of(agent)
+            .environment_for(&row.account);
+        let cwd = PathBuf::from(row.cwd.clone()?);
+        let cli = cli.or_else(|| row.acp_session_id.clone())?;
+        ph_agent::cli_sessions::sessions_in(agent, &cwd, &environment)
+            .into_iter()
+            .find(|past| past.id == cli)?
+            .path
+    })
+}
+
+/// Reads what the agent `said` since it was last asked something for the
+/// answer `review` waits for, and saves it; the review's id once saved.
+/// Blocking (the store, git): off the UI thread.
+fn answer_review(
+    store: &ph_store::Store,
+    row: &ph_store::sessions::Session,
+    review: &ph_store::reviews::PrReview,
+    agent: &str,
+    said: &[(&'static str, String)],
+) -> Option<i64> {
+    // The newest thing said first: the answer ends the turn, and what was
+    // said before the last question is an earlier turn's.
+    let replies = said
+        .iter()
+        .rev()
+        .take_while(|(role, _)| *role == "agent")
+        .map(|(_, text)| text.as_str());
+    for reply in replies {
+        if review.kind == "walkthrough" {
+            let Some(walkthrough) = ph_review::walkthrough::parse(reply) else {
+                continue;
+            };
+            return store
+                .finish_pr_run(review.id, &walkthrough.summary(), &walkthrough.to_data())
+                .inspect_err(|err| tracing::warn!("saving a walkthrough: {err:#}"))
+                .ok()
+                .map(|()| review.id);
+        }
+        let worktree = PathBuf::from(row.cwd.clone()?);
+        match ph_review::rounds::finish(store, review, reply, &worktree, agent) {
+            Ok(Some(_)) => return Some(review.id),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!("saving a review answered in a CLI: {err:#}");
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// An agent no longer followed, and what is kept of it.
@@ -666,20 +833,14 @@ fn keep_last_reply(
                 // A chat's own transcript (it went on in its agent's CLI,
                 // or is back in the chat by now) is not written over: what
                 // was said in the CLI is added to it on the way back.
-                let own_transcript =
-                    crate::workspace_screen::cli::has_chat_transcript(&job_store, &row);
-                let path = transcript.or_else(|| {
-                    // Its files are where its account keeps them.
-                    let environment = ph_agent::profiles::Profiles::load(&job_store)
-                        .of(agent)
-                        .environment_for(&row.account);
-                    let (cwd, cli) = (PathBuf::from(row.cwd.clone()?), cli?);
-                    ph_agent::cli_sessions::sessions_in(agent, &cwd, &environment)
-                        .into_iter()
-                        .find(|past| past.id == cli)?
-                        .path
-                })?;
+                let own_transcript = crate::cli_form::has_chat_transcript(&job_store, &row);
+                let path = session_file_of(&job_store, &row, agent, cli, transcript)?;
                 let said = ph_agent::cli_transcript::said(format, &path);
+                // A review it was asked for and answered as its terminal
+                // closed is read here, the last time its file is.
+                let name = ph_agent::agents::find(agent).map_or(agent, |spec| spec.name);
+                let reviewed = open_review(&job_store, session)
+                    .and_then(|review| answer_review(&job_store, &row, &review, name, &said));
                 let line = ph_agent::cli_transcript::first_line_of_last_reply(&said);
                 if !own_transcript {
                     // For Search: the start of each message is enough, and
@@ -698,13 +859,18 @@ fn keep_last_reply(
                 if line.is_some() {
                     let _ = job_store.set_session_line(session, line.as_deref());
                 }
-                Some(())
+                Some(reviewed)
             })
             .await;
-        let (Some(()), Some(project)) = (line, project) else {
+        let (Some(reviewed), Some(project)) = (line, project) else {
             return;
         };
-        cx.update(|cx| crate::session_changes::note(project, cx));
+        cx.update(|cx| {
+            if let Some(review) = reviewed {
+                ph_agent::review_rounds::ReviewRounds::recorded(review, cx);
+            }
+            crate::session_changes::note(project, cx)
+        });
     })
     .detach();
 }
@@ -1221,6 +1387,8 @@ pub(crate) fn launch(
             },
             looked_at: 0,
             looks: 0,
+            review_read: 0,
+            review_tries: 0,
         });
     Ok(terminal)
 }

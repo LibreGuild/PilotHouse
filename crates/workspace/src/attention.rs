@@ -80,6 +80,9 @@ fn look(cx: &mut App) {
     // For PilotHouse's Chrome extension: its badge and popup.
     let mut chrome_waiting = Vec::new();
     let mut chrome_working = Vec::new();
+    // For the companion in the corner of the screen: how many are at work,
+    // who waits, and what just ended.
+    let mut companion = ph_companion::Report::default();
     // A chat counts as watched only while the window it is on screen in is
     // the one in front (a window behind another app's shows nobody news).
     let active = cx.active_window();
@@ -106,17 +109,29 @@ fn look(cx: &mut App) {
             if summary.state == ChatState::NeedsYou {
                 waiting += 1;
             }
+            let viewing = looked_at && chats.is_viewing(session);
+            let told = || ph_companion::Note {
+                tag: format!("{TAG_PREFIX}{project}-{session}"),
+                title: summary.title.to_string(),
+                line: summary.line.clone().unwrap_or_default(),
+            };
+            // The companion says it also of a chat that is being looked
+            // at: it is the one that speaks, wherever the eyes are.
+            match summary.state {
+                ChatState::Working => companion.working += 1,
+                ChatState::NeedsYou => companion.waiting.push(told()),
+                _ => {}
+            }
             let before = cx
                 .global::<Attention>()
                 .seen
                 .get(&Watched::Chat(session))
                 .copied()
                 .unwrap_or(ChatState::Idle);
-            if let Some(title) = news(
-                before,
-                summary.state,
-                looked_at && chats.is_viewing(session),
-            ) {
+            if let Some(ending) = ending(before, summary.state) {
+                companion.ended.push((told(), ending));
+            }
+            if let Some(title) = news(before, summary.state, viewing) {
                 notes.push(SystemNotification {
                     tag: SharedString::from(format!("{TAG_PREFIX}{project}-{session}")),
                     title: format!("{}: {title}", summary.title).into(),
@@ -161,6 +176,22 @@ fn look(cx: &mut App) {
                 ph_terminal::TerminalHub::existing(agent.project, cx)
                     .is_some_and(|terminals| terminals.read(cx).active() == Some(&terminal))
             });
+        let told = || ph_companion::Note {
+            tag: tag.clone(),
+            title: agent
+                .title
+                .clone()
+                .unwrap_or_else(|| agent.agent.name.to_string()),
+            line: agent.line.clone().unwrap_or_default(),
+        };
+        match agent.state {
+            ChatState::Working => companion.working += 1,
+            ChatState::NeedsYou => companion.waiting.push(told()),
+            _ => {}
+        }
+        if let Some(ending) = ending(before, agent.state) {
+            companion.ended.push((told(), ending));
+        }
         if let Some(title) = news(before, agent.state, in_front) {
             let name = agent
                 .title
@@ -189,6 +220,21 @@ fn look(cx: &mut App) {
         cx.show_system_notification(note);
     }
     crate::browser_inbox::report(chrome_waiting, chrome_working, cx);
+    ph_companion::report(companion, cx);
+}
+
+/// How a chat that went from `before` to `after` ended, for the companion:
+/// it was at work and is done, or failed. A question is not an ending, and
+/// what was done before this run is not news.
+fn ending(before: ChatState, after: ChatState) -> Option<ph_companion::Ending> {
+    if before != ChatState::Working {
+        return None;
+    }
+    match after {
+        ChatState::Done => Some(ph_companion::Ending::Finished),
+        ChatState::Failed => Some(ph_companion::Ending::Failed),
+        _ => None,
+    }
 }
 
 /// Workspaces were renamed (or added, or removed): their names are read

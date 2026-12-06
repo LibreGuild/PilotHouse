@@ -44,6 +44,7 @@ const FEATURES: &[&str] = &[
     "explanations",
     "artifacts",
     "tour",
+    "companion",
 ];
 
 /// Keys of features that were removed, still read (and ignored) for one

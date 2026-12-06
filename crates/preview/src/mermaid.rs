@@ -134,11 +134,10 @@ pub fn draw(source: &str, dark: bool) -> Result<Diagram, String> {
 
 /// Draws `source` off the UI thread (once, however often it is asked for
 /// meanwhile), then draws the windows again; until then, [`cached`] has
-/// nothing for it. `wait` first lets typing go on (a diagram half typed is
-/// never drawn). Every window, not the one view that asked: several may
+/// nothing for it. Every window, not the one view that asked: several may
 /// wait for the same diagram, and a block of a Markdown view has no view
 /// of its own to tell.
-pub fn draw_soon(source: String, dark: bool, wait: bool, cx: &mut gpui_kit::App) {
+pub fn draw_soon(source: String, dark: bool, cx: &mut gpui_kit::App) {
     let key = (source, dark);
     if !DRAWING
         .lock()
@@ -147,11 +146,6 @@ pub fn draw_soon(source: String, dark: bool, wait: bool, cx: &mut gpui_kit::App)
         return;
     }
     cx.spawn(async move |cx| {
-        if wait {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
-        }
         let drawn = key.clone();
         cx.background_spawn(async move {
             let _ = draw(&drawn.0, drawn.1);

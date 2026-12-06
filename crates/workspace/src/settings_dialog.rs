@@ -61,6 +61,8 @@ pub(crate) fn open(
     let themes = theme_options(cx);
     // The shells installed, as found now (a few files looked for).
     let shells = shell_choices();
+    // The screens connected now, for the companion to stand on.
+    let screens = ph_companion::screens(cx);
     let store = AppState::store(cx).clone();
     // Each page's view is made when its page is first shown: several start
     // work of their own (a walk of every clone's size, a request to each
@@ -240,6 +242,9 @@ pub(crate) fn open(
                                                 .then(|| drives_page(drives.clone())),
                                             Some(storage_page(storage.clone())),
                                             Some(features_page()),
+                                            // (After the pages `Page::index`
+                                            // counts to.)
+                                            crate::companion::settings_page(&screens),
                                             Some(shortcuts_page()),
                                             Some(about_page()),
                                         ]

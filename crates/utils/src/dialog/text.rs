@@ -601,7 +601,9 @@ impl Render for Diff {
                 .into_any_element(),
             Some(_) => DiffView::new(&self.state)
                 .header_visible(false)
-                .soft_wrap(split)
+                // (Unwrapped, the vertical bar sits out of sight on the far
+                // edge of the longest line.)
+                .soft_wrap(true)
                 .into_any_element(),
         };
         let patch = self.patch.clone();

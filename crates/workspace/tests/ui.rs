@@ -787,11 +787,11 @@ fn keys_work_with_the_chat_folded(cx: &mut TestAppContext) {
     assert!(!folded(cx), "a new chat is not started out of sight");
 }
 
-/// Removing the workspace in front lands on the Bridge with another place
-/// ready behind it, so a new chat and the other commands have somewhere to
-/// go.
+/// Removing the workspace in front shows the one that was in front before
+/// it, not the Bridge: removing one workspace is not leaving them all. And
+/// removing another than the one in front leaves that one where it is.
 #[gpui_kit::test]
-fn removing_the_workspace_in_front_leaves_one_behind(cx: &mut TestAppContext) {
+fn removing_a_workspace_shows_the_one_before_it(cx: &mut TestAppContext) {
     let (window, workspace) = open_workspace(cx);
     let (alpha, beta) = two_workspaces("removed", window, &workspace, cx);
     cx.update_window(window, |_, window, cx| {
@@ -805,14 +805,44 @@ fn removing_the_workspace_in_front_leaves_one_behind(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|cx| {
         let workspace = workspace.read(cx);
-        assert_eq!(workspace.view(), ph_workspace::View::Bridge);
-        assert_eq!(workspace.active_project_id(), Some(alpha));
-    });
-    press(window, "secondary-n", cx);
-    cx.update(|cx| {
-        let workspace = workspace.read(cx);
         assert_eq!(workspace.view(), ph_workspace::View::Workspaces);
         assert_eq!(workspace.active_project_id(), Some(alpha));
+    });
+    // Another one, removed from where the user is: nothing moves.
+    let folder = temp_project("removed-gamma");
+    let gamma = cx
+        .update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let gamma = workspace.add_project_path(&folder, window, cx).unwrap();
+                workspace.open_project(alpha, window, cx);
+                workspace.ask_remove_project(gamma, window, cx);
+                gamma
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let workspace = workspace.read(cx);
+        assert!(
+            !workspace
+                .projects()
+                .iter()
+                .any(|project| project.id == gamma)
+        );
+        assert_eq!(workspace.view(), ph_workspace::View::Workspaces);
+        assert_eq!(workspace.active_project_id(), Some(alpha));
+    });
+    // From the Bridge, the Bridge stays, with a workspace ready behind it.
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_view(ph_workspace::View::Bridge, window, cx);
+            workspace.remove_project(alpha, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(workspace.read(cx).view(), ph_workspace::View::Bridge);
     });
 }
 

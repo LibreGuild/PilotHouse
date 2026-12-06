@@ -43,13 +43,6 @@ pub fn write(markdown: &str, cx: &mut App) {
     add_html(markdown);
 }
 
-/// Puts `markdown` on the clipboard as it is written and as HTML: for a
-/// view that edits Markdown, where pasted text should stay Markdown.
-pub fn write_source(markdown: &str, cx: &mut App) {
-    cx.write_to_clipboard(ClipboardItem::new_string(markdown.to_string()));
-    add_html(markdown);
-}
-
 /// Adds the HTML of `markdown` to what was just copied (in the app only).
 fn add_html(markdown: &str) {
     if SYSTEM_CLIPBOARD.load(std::sync::atomic::Ordering::Relaxed)

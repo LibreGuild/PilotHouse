@@ -21,7 +21,9 @@ mod board_window;
 mod bridge;
 mod browser_inbox;
 mod chat_search;
+mod cli_form;
 mod command_palette;
+mod companion;
 mod context_panel;
 mod copies;
 mod detect;
@@ -90,6 +92,7 @@ use gpui_kit::App;
 pub fn init(cx: &mut App) {
     review::install(AppState::store(cx).clone(), cx);
     attention::install(cx);
+    companion::install(cx);
     terminal_agents::install(cx);
     // Read once at the start: what counts usage reads every account's
     // files, and has no store at hand.
@@ -103,6 +106,8 @@ pub fn init(cx: &mut App) {
     actions::bind_keys(cx);
     network_drives::install(cx);
     sidebar::load_sizes(cx);
+    // A missing language server is offered once (and when it was, kept).
+    ph_files::server_offer::init(AppState::store(cx).clone());
     // Ctrl+P and Ctrl+T are a shell's too: in a terminal they stay its own.
     ph_files::init(
         cx,

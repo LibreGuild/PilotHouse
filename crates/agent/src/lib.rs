@@ -27,6 +27,7 @@ pub mod claude_rules;
 pub mod cli_sessions;
 pub mod cli_transcript;
 pub mod cline;
+mod codex;
 mod connection;
 mod entry_view;
 pub mod evidence;

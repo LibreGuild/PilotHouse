@@ -214,7 +214,7 @@ impl Render for ShareView {
                     })
                     .child(choice)
                     .child(div().text_xs().text_color(muted).child(format!(
-                        "What you entered in it for yourself is not shown to them. Sharing ends when you stop it, or quit {name}."
+                        "What you entered in it for yourself is not shown to them. It stays shared, on the same link, until you stop it: also after {name} was started again."
                     ))),
             })
             // Said before a link is given, not found out by a colleague.

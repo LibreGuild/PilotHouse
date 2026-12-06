@@ -76,6 +76,7 @@ More in [docs/features/explanations.md](docs/features/explanations.md).
 - **Workspaces** with any number of folders (each Git repository has its own tools) or none. Each has a colour and a dot for what it is doing, and can move to a window of its own; one list, opened from the workspace's name in the title bar, goes between them.
 - **Tasks on their own branch:** a worktree per task, so an agent works there while your checkout stays as it is.
 - **Two panes:** the chat, and one result pane for Git, Preview, Terminal and Files. Either folds away to give the other the window.
+- **Companion:** a small pixel-art character in a corner of your screen, over every app: grey at rest, in colour while agents work, and it tells you when one needs you or is done, so you can be somewhere else meanwhile.
 
 ### Code, Git and pull requests
 - **Code:** a file tree with Git marks, an editor with language servers (diagnostics, hover, definition, references, rename, outline), workspace search, and a viewer for multi-gigabyte logs.

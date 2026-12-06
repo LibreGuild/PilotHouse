@@ -184,7 +184,7 @@ impl GithubView {
             cx,
         );
         let store = self.store.clone();
-        let space = project.id;
+        let (space, repo) = (project.id, id.clone());
         let work = cx.background_spawn(async move {
             crate::review::prepare(
                 &store, project.id, &hosting, &pull, &template, kind, agent.name,
@@ -196,23 +196,53 @@ impl GithubView {
                 let result = work.await;
                 _ = this.update_in(cx, |this, window, cx| {
                     this.set_starting(&key, None, cx);
-                    let started = result.is_ok();
-                    chat.update(cx, |chat, cx| match result {
-                        Ok(prepared) => chat.start_review_turn(
-                            Some(prepared.review_id),
-                            Some(ReviewTurn::Round),
-                            Some(agent),
-                            prepared.worktree,
-                            prepared.title,
-                            prepared.display,
-                            prepared.prompt,
-                            window,
-                            cx,
-                        ),
-                        Err(err) => {
-                            chat.set_failed(format!("Could not start the review: {err:#}"), cx)
+                    // With the chat showing a CLI, the review is asked for
+                    // and answered there: its findings are read from what
+                    // the agent says in it, as from a chat's reply.
+                    let in_cli = this.cli_taking(&repo, agent, cx);
+                    let started = match (result, in_cli) {
+                        (Ok(prepared), Some(cli)) => {
+                            let review = prepared.review_id;
+                            let asked = this.ask_in_cli(
+                                &cli,
+                                &chat,
+                                agent,
+                                prepared.worktree,
+                                &prepared.title,
+                                prepared.prompt,
+                                cx,
+                            );
+                            if let Some(session) = asked
+                                && let Err(err) = this.store.set_pr_review_session(review, session)
+                            {
+                                tracing::warn!("binding a review to its CLI session: {err:#}");
+                            }
+                            // Followed by its terminal, not by the chats.
+                            false
                         }
-                    });
+                        (Ok(prepared), None) => {
+                            chat.update(cx, |chat, cx| {
+                                chat.start_review_turn(
+                                    Some(prepared.review_id),
+                                    Some(ReviewTurn::Round),
+                                    Some(agent),
+                                    prepared.worktree,
+                                    prepared.title,
+                                    prepared.display,
+                                    prepared.prompt,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            true
+                        }
+                        (Err(err), _) => {
+                            chat.update(cx, |chat, cx| {
+                                chat.set_failed(format!("Could not start the review: {err:#}"), cx)
+                            });
+                            false
+                        }
+                    };
                     if started && let Some(session) = chat.read(cx).active_session_id(cx) {
                         this.set_running(key, space, session, window, cx);
                     }
@@ -403,25 +433,37 @@ impl GithubView {
         });
         super::push_work(
             &mut self._work,
-            cx.spawn_in(window, async move |_, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let result = work.await;
-                _ = chat.update_in(cx, |chat, window, cx| match result {
+                _ = this.update_in(cx, |this, window, cx| match result {
                     Ok((run_id, worktree, title, display, prompt)) => {
-                        chat.start_review_turn(
-                            None,
-                            Some(ReviewTurn::Walkthrough { run_id }),
-                            Some(agent),
-                            worktree,
-                            title,
-                            display,
-                            prompt,
-                            window,
-                            cx,
-                        );
+                        match this.cli_taking(&id, agent, cx) {
+                            // Asked for and written in the CLI in front.
+                            Some(cli) => {
+                                let asked = this
+                                    .ask_in_cli(&cli, &chat, agent, worktree, &title, prompt, cx);
+                                if let Some(session) = asked {
+                                    let _ = this.store.set_pr_review_session(run_id, session);
+                                }
+                            }
+                            None => chat.update(cx, |chat, cx| {
+                                chat.start_review_turn(
+                                    None,
+                                    Some(ReviewTurn::Walkthrough { run_id }),
+                                    Some(agent),
+                                    worktree,
+                                    title,
+                                    display,
+                                    prompt,
+                                    window,
+                                    cx,
+                                )
+                            }),
+                        }
                         // Every view of the pull request shows it being written.
                         ph_agent::review_rounds::ReviewRounds::recorded(run_id, cx);
                     }
-                    Err(err) => chat.set_failed(format!("{err:#}"), cx),
+                    Err(err) => chat.update(cx, |chat, cx| chat.set_failed(format!("{err:#}"), cx)),
                 });
             }),
         );
@@ -467,18 +509,69 @@ impl GithubView {
                 prompt,
             ))
         });
+        let agent = ph_agent::chats::default_agent(&self.store);
         super::push_work(
             &mut self._work,
-            cx.spawn_in(window, async move |_, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let result = work.await;
-                _ = chat.update_in(cx, |chat, window, cx| match result {
+                _ = this.update_in(cx, |this, window, cx| match result {
                     Ok((worktree, title, display, prompt)) => {
-                        chat.start_question(worktree, title, display, prompt, window, cx)
+                        match this.cli_taking(&id, agent, cx) {
+                            Some(cli) => {
+                                this.ask_in_cli(&cli, &chat, agent, worktree, &title, prompt, cx);
+                            }
+                            None => chat.update(cx, |chat, cx| {
+                                chat.start_question(worktree, title, display, prompt, window, cx)
+                            }),
+                        }
                     }
-                    Err(err) => chat.set_failed(format!("{err:#}"), cx),
+                    Err(err) => chat.update(cx, |chat, cx| chat.set_failed(format!("{err:#}"), cx)),
                 });
             }),
         );
+    }
+
+    /// The CLI form of repository `id`'s chat, when what is asked of
+    /// `agent` there now goes to its CLI (see `CliForm::takes`).
+    fn cli_taking(
+        &self,
+        id: &RepoId,
+        agent: &'static ph_agent::agents::AgentSpec,
+        cx: &gpui_kit::App,
+    ) -> Option<gpui_kit::Entity<crate::cli_form::CliForm>> {
+        let (cli, _) = self.clis.get(id)?;
+        cli.read(cx).takes(agent, cx).then(|| cli.clone())
+    }
+
+    /// Asks `agent` `prompt` in its CLI, in the pull request's checkout
+    /// `worktree` (see `CliForm::ask`); the session it was asked in, or
+    /// `None` with the chat saying why not.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_in_cli(
+        &self,
+        cli: &gpui_kit::Entity<crate::cli_form::CliForm>,
+        chat: &gpui_kit::Entity<ph_agent::ChatPanel>,
+        agent: &'static ph_agent::agents::AgentSpec,
+        worktree: std::path::PathBuf,
+        title: &str,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) -> Option<ph_store::sessions::SessionId> {
+        // What a chat here is told with its first message, and holds its
+        // agent to: the CLI's own rules for what it may do apply instead,
+        // so it is said at least.
+        let prompt = format!(
+            "(Note from {}: this is its own checkout of a pull request, at {}. It is read-only: read, search and run \
+             read-only commands such as git diff, log and show, but never edit files, commit, push or install anything.)\n\n{prompt}",
+            ph_brand::NAME,
+            worktree.display()
+        );
+        let asked = cli.update(cx, |cli, cx| cli.ask(agent, worktree, title, prompt, cx));
+        chat.update(cx, |chat, cx| match &asked {
+            Ok(_) => chat.set_busy(None, cx),
+            Err(err) => chat.set_failed(format!("{err:#}"), cx),
+        });
+        asked.ok().map(|session| session.id)
     }
 
     /// The chat beside pull request `number` of repository `id`, shown and

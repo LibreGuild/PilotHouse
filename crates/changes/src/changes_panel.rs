@@ -69,6 +69,17 @@ pub enum ChangesPanelEvent {
     CommitShown(Option<(String, String)>),
 }
 
+/// What the pane beside the list of changes shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// The diff.
+    Changes,
+    /// What an agent's review found, each finding in full.
+    Findings,
+    /// The changes told in plain words.
+    Explanation,
+}
+
 enum State {
     Loading,
     NotRepository,
@@ -128,8 +139,12 @@ pub struct ChangesPanel {
     /// gives it (this crate knows no agents); `None` where the build has no
     /// explanations, and then nothing here offers one.
     explanation: Option<gpui_kit::AnyView>,
-    /// The explanation shows in place of the diff.
-    explaining: bool,
+    /// What the pane beside the list shows: the diff, or in its place the
+    /// review's findings or the explanation.
+    reading: Reading,
+    /// What an agent's review of the changes found, read in full under
+    /// *Findings* (each is also a note on its line).
+    findings: Vec<crate::notes::ReviewFinding>,
     /// The agent *Review* and *Explain* run with, by name (the one chats
     /// start with), as whoever shows the panel says it.
     agent: Option<SharedString>,
@@ -238,7 +253,8 @@ impl ChangesPanel {
             writer: None,
             review: review::Review::new(cx),
             explanation: None,
-            explaining: false,
+            reading: Reading::Changes,
+            findings: Vec::new(),
             agent: None,
             wide: None,
             undo: Vec::new(),
@@ -551,7 +567,9 @@ impl ChangesPanel {
     /// in place of the diff when asked for (*Explain*, or the switch over
     /// the diff). With `None` the panel offers no explanations.
     pub fn set_explanation(&mut self, view: Option<gpui_kit::AnyView>, cx: &mut Context<Self>) {
-        self.explaining &= view.is_some();
+        if view.is_none() && self.reading == Reading::Explanation {
+            self.reading = Reading::Changes;
+        }
         self.explanation = view;
         if let Some(history) = &self.history {
             let explains = self.explanation.is_some();
@@ -567,7 +585,7 @@ impl ChangesPanel {
             self.view = GitView::Changes;
             self.branch = None;
             self._branch_task = None;
-            self.explaining = true;
+            self.reading = Reading::Explanation;
             cx.notify();
         }
     }
@@ -930,7 +948,7 @@ impl ChangesPanel {
                         .when(!narrow, |this| this.label("Review"))
                         .accessibility_label("Review")
                         .tooltip(ph_ui::tip(format!(
-                            "{}{agent} reviews these changes before you push; its findings land on the lines as notes",
+                            "{}{agent} reviews these changes before you push; what it finds is listed here and noted on the lines",
                             if narrow { "Review: " } else { "" }
                         )))
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ChangesPanelEvent::ReviewChanges))),
@@ -948,7 +966,7 @@ impl ChangesPanel {
                                 if narrow { "Explain: " } else { "" }
                             )))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.explaining = true;
+                                this.reading = Reading::Explanation;
                                 cx.emit(ChangesPanelEvent::ExplainChanges);
                                 cx.notify();
                             })),
@@ -1092,12 +1110,68 @@ impl ChangesPanel {
             .into_any_element()
     }
 
-    /// Puts an agent's review findings on the lines as notes, in place of
-    /// those of its review before.
-    pub fn set_review_notes(&mut self, notes: Vec<crate::notes::Note>, cx: &mut Context<Self>) {
+    /// Takes an agent's review of the changes, in place of its review
+    /// before: each finding a note on its line, and all of them to read in
+    /// full under *Findings*, which is shown.
+    pub fn set_review(
+        &mut self,
+        notes: Vec<crate::notes::Note>,
+        findings: Vec<crate::notes::ReviewFinding>,
+        cx: &mut Context<Self>,
+    ) {
         self.notes.retain(|note| !note.from_review);
         self.notes.extend(notes);
+        self.reading = if findings.is_empty() {
+            Reading::Changes
+        } else {
+            self.view = GitView::Changes;
+            Reading::Findings
+        };
+        self.findings = findings;
         self.list.remeasure_items(0..1);
+        cx.notify();
+    }
+
+    /// What the pane beside the list shows now: what was asked for, while
+    /// there is such a thing to show.
+    pub(crate) fn shown_reading(&self) -> Reading {
+        match self.reading {
+            Reading::Findings if self.findings.is_empty() => Reading::Changes,
+            Reading::Explanation if self.explanation.is_none() => Reading::Changes,
+            reading => reading,
+        }
+    }
+
+    /// Drops finding `label` (it was looked at and is not to be fixed), and
+    /// its note with it.
+    pub(crate) fn dismiss_finding(&mut self, label: &str, cx: &mut Context<Self>) {
+        self.findings.retain(|finding| finding.label != label);
+        let prefix = format!("{label} ");
+        self.notes
+            .retain(|note| !(note.from_review && note.text.starts_with(&prefix)));
+        self.list.remeasure_items(0..1);
+        cx.notify();
+    }
+
+    /// Gives the findings (all, or the one named) to the chat in front to
+    /// fix, each in full. They leave the pane with that, as notes do.
+    pub(crate) fn fix_findings(&mut self, label: Option<&str>, cx: &mut Context<Self>) {
+        let (asked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.findings)
+            .into_iter()
+            .partition(|finding| label.is_none_or(|label| finding.label == label));
+        self.findings = kept;
+        if asked.is_empty() {
+            return;
+        }
+        for finding in &asked {
+            let prefix = format!("{} ", finding.label);
+            self.notes
+                .retain(|note| !(note.from_review && note.text.starts_with(&prefix)));
+        }
+        self.list.remeasure_items(0..1);
+        cx.emit(ChangesPanelEvent::SendNotes(crate::notes::findings_prompt(
+            &asked, &self.root,
+        )));
         cx.notify();
     }
 
@@ -1227,6 +1301,7 @@ impl ChangesPanel {
                         .label("Clear")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notes.clear();
+                            this.findings.clear();
                             this.list.remeasure();
                             cx.notify();
                         })),
@@ -1242,8 +1317,25 @@ impl ChangesPanel {
                         })
                         .tooltip("Give every note to the chat in front, as one message")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let text = crate::notes::prompt(&this.notes, &this.root);
-                            this.notes.clear();
+                            // A review's findings go in full; notes written
+                            // by hand as they were written.
+                            let own: Vec<_> = std::mem::take(&mut this.notes)
+                                .into_iter()
+                                .filter(|note| !note.from_review)
+                                .collect();
+                            let findings = std::mem::take(&mut this.findings);
+                            let mut text = String::new();
+                            if !findings.is_empty() {
+                                text.push_str(&crate::notes::findings_prompt(
+                                    &findings, &this.root,
+                                ));
+                            }
+                            if !own.is_empty() {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&crate::notes::prompt(&own, &this.root));
+                            }
                             this.list.remeasure();
                             cx.emit(ChangesPanelEvent::SendNotes(text));
                             cx.notify();
@@ -1608,7 +1700,7 @@ impl ChangesPanel {
                 // The explanation shows there too, also of new files alone.
                 let (Some(wide), true) = (
                     self.wide,
-                    self.review.has_files(cx) || (self.explaining && self.explanation.is_some()),
+                    self.review.has_files(cx) || self.shown_reading() != Reading::Changes,
                 ) else {
                     return list;
                 };

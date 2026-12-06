@@ -1,20 +1,13 @@
-//! A Markdown document as blocks for the rich editor: headings, paragraphs,
-//! list items, to-dos, quotes, code, dividers, tables and anything else as
-//! raw Markdown.
+//! A Markdown document as its blocks: headings, paragraphs, list items,
+//! to-dos, quotes, code, dividers, and anything else (tables, HTML, front
+//! matter) as it is written.
 //!
-//! The Markdown text stays the truth. A block keeps the exact text it was
-//! read from until it is edited, and the whitespace between blocks is kept
-//! too, so editing one paragraph changes only that paragraph in the file.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! The rendered view of a long document shows it a block at a time (see
+//! [`crate::markdown`]), and the editor goes on with a list when Enter is
+//! pressed in one ([`continue_list`]). Each block keeps the exact text it
+//! was read from, and the whitespace after it.
 
 use markdown::mdast::Node;
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_id() -> u64 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -40,7 +33,7 @@ pub enum Kind {
         lang: String,
     },
     Divider,
-    /// Kept and edited as Markdown: tables, HTML, front matter, footnotes…
+    /// Kept as Markdown: tables, HTML, front matter, footnotes…
     Raw,
 }
 
@@ -51,100 +44,17 @@ impl Kind {
             Kind::Bullet { .. } | Kind::Numbered { .. } | Kind::Todo { .. }
         )
     }
-
-    /// The indent of a list item (nesting), empty otherwise.
-    pub fn indent(&self) -> &str {
-        match self {
-            Kind::Bullet { indent, .. }
-            | Kind::Numbered { indent, .. }
-            | Kind::Todo { indent, .. } => indent,
-            _ => "",
-        }
-    }
-
-    /// Whether the body is edited as text that keeps its line breaks and
-    /// spacing exactly (code, tables, raw Markdown).
-    pub fn is_literal(&self) -> bool {
-        matches!(self, Kind::Code { .. } | Kind::Raw)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
-    pub id: u64,
     pub kind: Kind,
     /// The text without its Markdown marks (`# `, `- [ ] `, `> `, fences).
     pub body: String,
+    /// The block as it is written.
+    pub source: String,
     /// The whitespace after the block, up to the next one.
     pub gap: String,
-    /// The exact text the block was read from, while it is unchanged.
-    original: Option<String>,
-}
-
-impl Block {
-    pub fn new(kind: Kind, body: impl Into<String>) -> Self {
-        Self {
-            id: next_id(),
-            kind,
-            body: body.into(),
-            gap: "\n\n".into(),
-            original: None,
-        }
-    }
-
-    /// Changes the text; the block is written out afresh from now on.
-    pub fn set_body(&mut self, body: String) {
-        if body != self.body {
-            self.body = body;
-            self.original = None;
-        }
-    }
-
-    pub fn set_kind(&mut self, kind: Kind) {
-        if kind != self.kind {
-            self.kind = kind;
-            self.original = None;
-        }
-    }
-
-    /// The block as Markdown.
-    pub fn source(&self) -> String {
-        if let Some(original) = &self.original {
-            return original.clone();
-        }
-        let body = &self.body;
-        match &self.kind {
-            Kind::Paragraph | Kind::Raw => body.clone(),
-            Kind::Heading(level) => format!("{} {body}", "#".repeat((*level).clamp(1, 6) as usize)),
-            Kind::Bullet { indent, marker } => format!("{indent}{marker} {body}"),
-            Kind::Numbered {
-                indent,
-                number,
-                delimiter,
-            } => format!("{indent}{number}{delimiter} {body}"),
-            Kind::Todo {
-                indent,
-                marker,
-                checked,
-            } => format!(
-                "{indent}{marker} [{}] {body}",
-                if *checked { "x" } else { " " }
-            ),
-            Kind::Quote => body
-                .lines()
-                .map(|line| {
-                    if line.is_empty() {
-                        ">".to_string()
-                    } else {
-                        format!("> {line}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-            Kind::Code { fence, lang } => format!("{fence}{lang}\n{body}\n{fence}"),
-            Kind::Divider => "---".into(),
-        }
-    }
 }
 
 /// A document: what comes before the first block, and the blocks.
@@ -212,11 +122,10 @@ impl Document {
                 let source = &text[start..end];
                 let (kind, body) = classify(source);
                 Block {
-                    id: next_id(),
                     kind,
                     body,
+                    source: source.to_string(),
                     gap: text[end..next.max(end)].to_string(),
-                    original: Some(source.to_string()),
                 }
             })
             .collect();
@@ -227,105 +136,22 @@ impl Document {
         Self {
             leading: String::new(),
             blocks: vec![Block {
-                id: next_id(),
                 kind: Kind::Raw,
                 body: text.to_string(),
+                source: text.to_string(),
                 gap: String::new(),
-                original: Some(text.to_string()),
             }],
         }
     }
 
+    /// The document as it was read.
     pub fn text(&self) -> String {
         let mut out = self.leading.clone();
         for block in &self.blocks {
-            out.push_str(&block.source());
+            out.push_str(&block.source);
             out.push_str(&block.gap);
         }
         out
-    }
-
-    pub fn index_of(&self, id: u64) -> Option<usize> {
-        self.blocks.iter().position(|block| block.id == id)
-    }
-
-    /// Puts `block` after block `ix` (at the start for `None`). A list item
-    /// after an item of a tight list joins it on the next line; anything
-    /// else is set off by a blank line.
-    pub fn insert_after(&mut self, ix: Option<usize>, mut block: Block) -> usize {
-        let at = ix.map_or(0, |ix| ix + 1);
-        let Some(ix) = ix.filter(|ix| *ix < self.blocks.len()) else {
-            block.gap = if self.blocks.is_empty() { "\n" } else { "\n\n" }.into();
-            self.blocks.insert(0, block);
-            return 0;
-        };
-        let before = &self.blocks[ix];
-        let in_tight_list = before.kind.is_list()
-            && (before.gap == "\n"
-                || (ix > 0
-                    && self.blocks[ix - 1].kind.is_list()
-                    && self.blocks[ix - 1].gap == "\n"));
-        let tight = in_tight_list && block.kind.is_list();
-        // The new block ends where the one before used to.
-        block.gap = std::mem::replace(
-            &mut self.blocks[ix].gap,
-            if tight { "\n" } else { "\n\n" }.into(),
-        );
-        if !tight && at < self.blocks.len() && !block.gap.contains("\n\n") {
-            block.gap = "\n\n".into();
-        }
-        if block.gap.is_empty() && at < self.blocks.len() {
-            block.gap = "\n\n".into();
-        }
-        self.blocks.insert(at, block);
-        at
-    }
-
-    pub fn remove(&mut self, ix: usize) -> Block {
-        let removed = self.blocks.remove(ix);
-        // The block before ends where the removed one did, when that kept
-        // the blocks apart (or ended the file).
-        if ix > 0 && (ix == self.blocks.len() || removed.gap.contains("\n\n")) {
-            self.blocks[ix - 1].gap = removed.gap.clone();
-        }
-        removed
-    }
-
-    /// Renumbers the numbered items of the list that block `ix` is in.
-    pub fn renumber(&mut self, ix: usize) {
-        let Some(Kind::Numbered { indent, .. }) =
-            self.blocks.get(ix).map(|block| block.kind.clone())
-        else {
-            return;
-        };
-        let mut start = ix;
-        while start > 0
-            && matches!(&self.blocks[start - 1].kind, Kind::Numbered { indent: i, .. } if *i == indent)
-        {
-            start -= 1;
-        }
-        let mut number = match &self.blocks[start].kind {
-            Kind::Numbered { number, .. } => *number,
-            _ => 1,
-        };
-        let mut at = start;
-        while let Some(block) = self.blocks.get_mut(at) {
-            match &mut block.kind {
-                Kind::Numbered {
-                    indent: i,
-                    number: n,
-                    ..
-                } if *i == indent => {
-                    if *n != number {
-                        *n = number;
-                        block.original = None;
-                    }
-                }
-                _ => break,
-            }
-            number += 1;
-            at += 1;
-        }
     }
 }
 
@@ -509,96 +335,6 @@ pub fn continue_list(line: &str) -> Option<Continue> {
     }))
 }
 
-/// A Markdown shortcut typed at the start of a paragraph (`# `, `- `,
-/// `1. `, `[] `, `> `, ```` ``` ````): the kind it makes and the text left.
-pub fn shortcut(body: &str) -> Option<(Kind, String)> {
-    let shortcuts: [(&str, Kind); 12] = [
-        ("# ", Kind::Heading(1)),
-        ("## ", Kind::Heading(2)),
-        ("### ", Kind::Heading(3)),
-        (
-            "- ",
-            Kind::Bullet {
-                indent: String::new(),
-                marker: '-',
-            },
-        ),
-        (
-            "* ",
-            Kind::Bullet {
-                indent: String::new(),
-                marker: '-',
-            },
-        ),
-        (
-            "1. ",
-            Kind::Numbered {
-                indent: String::new(),
-                number: 1,
-                delimiter: '.',
-            },
-        ),
-        (
-            "[] ",
-            Kind::Todo {
-                indent: String::new(),
-                marker: '-',
-                checked: false,
-            },
-        ),
-        (
-            "[ ] ",
-            Kind::Todo {
-                indent: String::new(),
-                marker: '-',
-                checked: false,
-            },
-        ),
-        (
-            "- [ ] ",
-            Kind::Todo {
-                indent: String::new(),
-                marker: '-',
-                checked: false,
-            },
-        ),
-        ("> ", Kind::Quote),
-        (
-            "```",
-            Kind::Code {
-                fence: "```".into(),
-                lang: String::new(),
-            },
-        ),
-        ("---", Kind::Divider),
-    ];
-    if body == "---" {
-        return Some((Kind::Divider, String::new()));
-    }
-    if body.starts_with("```") && !body.contains('\n') {
-        let lang = body.trim_start_matches('`').trim().to_string();
-        if body.ends_with(' ') || body == "```" {
-            return Some((
-                Kind::Code {
-                    fence: "```".into(),
-                    lang,
-                },
-                String::new(),
-            ));
-        }
-        return None;
-    }
-    // Longest prefix first: `- [ ] ` before `- `.
-    let mut matches: Vec<&(&str, Kind)> = shortcuts
-        .iter()
-        .filter(|(prefix, _)| *prefix != "---" && *prefix != "```" && body.starts_with(prefix))
-        .collect();
-    matches.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
-    matches
-        .first()
-        .map(|(prefix, kind)| (kind.clone(), body[prefix.len()..].to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,10 +376,6 @@ mod tests {
         assert_eq!(heading("# Title #  "), (1, "Title".into()));
         assert_eq!(heading("# An escaped \\#"), (1, "An escaped \\#".into()));
         assert_eq!(heading("### ###"), (3, String::new()));
-        // Edited, such a heading is written back with its `#`.
-        let mut document = Document::parse("# C#\n\nText\n");
-        document.blocks[0].set_body("Why C#".into());
-        assert_eq!(document.text(), "# Why C#\n\nText\n");
     }
 
     #[test]
@@ -663,57 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_change_only_their_block() {
-        let mut document = Document::parse(SAMPLE);
-        document.blocks[1].set_body("New title".into());
-        if let Kind::Todo { checked, .. } = &mut document.blocks[4].kind {
-            *checked = true;
-        }
-        document.blocks[4].original = None;
-        let text = document.text();
-        assert!(text.contains("# New title\n\nSome *text*\non two lines."));
-        assert!(text.contains("- [x] done\n- [x] todo\n  - nested\n"));
-        assert_eq!(text.len(), SAMPLE.len() + 4);
-        document.blocks[7].set_body("one\n\ntwo".into());
-        assert!(document.text().contains("> one\n>\n> two"));
-    }
-
-    #[test]
-    fn inserts_keep_lists_together() {
-        let mut document = Document::parse("- a\n- b\n\nText\n");
-        let at = document.insert_after(
-            Some(1),
-            Block::new(
-                Kind::Bullet {
-                    indent: String::new(),
-                    marker: '-',
-                },
-                "c",
-            ),
-        );
-        assert_eq!(at, 2);
-        assert_eq!(document.text(), "- a\n- b\n- c\n\nText\n");
-        document.insert_after(Some(3), Block::new(Kind::Paragraph, "End"));
-        assert_eq!(document.text(), "- a\n- b\n- c\n\nText\n\nEnd\n");
-        document.remove(4);
-        assert_eq!(document.text(), "- a\n- b\n- c\n\nText\n");
-        let mut empty = Document::parse("");
-        empty.insert_after(None, Block::new(Kind::Paragraph, "Hello"));
-        assert_eq!(empty.text(), "Hello\n");
-    }
-
-    #[test]
-    fn renumbers_lists_and_reads_shortcuts() {
-        let mut document = Document::parse("1. a\n1. b\n1. c\n");
-        document.renumber(0);
-        assert_eq!(document.text(), "1. a\n2. b\n3. c\n");
-        assert!(matches!(shortcut("## Hi"), Some((Kind::Heading(2), body)) if body == "Hi"));
-        assert!(matches!(shortcut("- [ ] Buy"), Some((Kind::Todo { .. }, body)) if body == "Buy"));
-        assert!(matches!(shortcut("- item"), Some((Kind::Bullet { .. }, body)) if body == "item"));
-        assert!(
-            matches!(shortcut("```rust "), Some((Kind::Code { lang, .. }, _)) if lang == "rust")
-        );
-        assert!(shortcut("plain text").is_none());
+    fn enter_goes_on_with_a_list() {
         assert_eq!(
             continue_list("  - item"),
             Some(Continue::Item("  - ".into()))
@@ -728,6 +410,5 @@ mod tests {
         );
         assert_eq!(continue_list("- "), Some(Continue::End));
         assert_eq!(continue_list("plain"), None);
-        assert!(shortcut("```rust").is_none());
     }
 }

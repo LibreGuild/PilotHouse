@@ -1625,11 +1625,7 @@ impl ChatPanel {
     /// away.
     fn render_terminal_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let agent = self.active.read(cx).agent();
-        if self.cli_view.is_none()
-            || !agents::chat_unsupported(agent.id)
-            || !ph_brand::enabled(ph_brand::Feature::Terminal)
-            || self.project.read_only
-        {
+        if !self.has_cli_form() || !agents::chat_unsupported(agent.id) {
             return None;
         }
         Some(

@@ -21,6 +21,56 @@ pub struct Note {
     pub removed: bool,
 }
 
+/// One finding of an agent's review of the changes, as the Git tab reads
+/// it in full (its note on the line is the short of it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewFinding {
+    /// `F1`, `F2`…: its name, kept from one review of the changes to the
+    /// next.
+    pub label: String,
+    /// `critical`, `major`, `minor` or `nit`.
+    pub severity: String,
+    pub title: String,
+    /// Project-relative path and 1-based line (none: about the changes as
+    /// a whole).
+    pub path: String,
+    pub line: Option<u32>,
+    /// What happens, why it matters, an example: Markdown.
+    pub body: String,
+    /// How to fix it: Markdown, with the replacement code when there is.
+    pub fix: String,
+}
+
+/// The findings as one message for the agent: each in full, so it fixes
+/// what was found and not what a one-line note leaves it to guess.
+pub fn findings_prompt(findings: &[ReviewFinding], root: &Path) -> String {
+    let mut text = format!(
+        "A review of the uncommitted changes in {} found the following. Fix each one, then say what you changed:\n",
+        root.display()
+    );
+    for finding in findings {
+        text.push_str(&format!(
+            "\n## {} [{}] {}\n",
+            finding.label,
+            finding.severity,
+            finding.title.trim()
+        ));
+        if !finding.path.is_empty() {
+            text.push_str(&match finding.line {
+                Some(line) => format!("At {}:{line}\n", finding.path),
+                None => format!("In {}\n", finding.path),
+            });
+        }
+        if !finding.body.trim().is_empty() {
+            text.push_str(&format!("\n{}\n", finding.body.trim()));
+        }
+        if !finding.fix.trim().is_empty() {
+            text.push_str(&format!("\nFix: {}\n", finding.fix.trim()));
+        }
+    }
+    text
+}
+
 /// The new-file line number of each line of a hunk (`None` for removed
 /// lines), from its `@@ -a,b +c,d @@` header.
 pub fn new_line_numbers(header: &str, lines: &[String]) -> Vec<Option<u32>> {

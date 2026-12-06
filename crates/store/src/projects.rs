@@ -100,6 +100,16 @@ pub struct ProjectUiState {
     /// chats* still, and get their tab back when they are opened again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closed_tabs: Vec<i64>,
+    /// The other tools opened in the result pane (`runs`, `tests`, …),
+    /// which keep their name over it until it is closed, in the order
+    /// they were opened.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub result_tabs: Vec<String>,
+    /// The names over the result pane that were closed (`changes`,
+    /// `preview`, `terminal`, `files`): they are under *More* until opened
+    /// again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_tabs: Vec<String>,
 }
 
 impl Project {
@@ -585,6 +595,23 @@ impl Store {
         };
         drop(conn);
         self.with_folders(project)
+    }
+
+    /// The space of the presentation whose folder is `folder`, if one was
+    /// made (see [`Self::presentation_space`]).
+    pub fn presentation_space_at(&self, folder: &Path) -> Result<Option<Project>> {
+        let Ok(folder) = crate::paths::canonical(folder) else {
+            return Ok(None);
+        };
+        let project = self
+            .conn()
+            .query_row(
+                "SELECT * FROM projects WHERE path = ?1 AND kind = 'presentation'",
+                params![folder.to_string_lossy()],
+                Project::from_row,
+            )
+            .optional()?;
+        Ok(project)
     }
 
     /// The GitHub repository space whose managed clone is `clone`, if made.

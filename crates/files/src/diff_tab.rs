@@ -108,8 +108,11 @@ impl Render for DiffTab {
                 .description("The files are as they were at the last commit.")
                 .into_any_element()
         } else {
-            // Side by side, long lines wrap so both sides stay in view.
-            Diff::new(&self.state).soft_wrap(split).into_any_element()
+            // Long lines wrap, side by side and one under the other: unwrapped,
+            // the diff scrolls sideways with its vertical bar on the far edge
+            // of the longest line, out of sight until scrolled all the way
+            // right (the library draws it on the list, not over the pane).
+            Diff::new(&self.state).soft_wrap(true).into_any_element()
         };
         v_flex()
             .size_full()

@@ -401,6 +401,7 @@ mod tests {
                         }
                         Ok(())
                     },
+                    letting_go: |_, _| {},
                     renamed: |_, _, _| {},
                     kinds: Vec::new(),
                 },

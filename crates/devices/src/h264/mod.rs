@@ -45,6 +45,26 @@ fn starts_picture(nal: &[u8]) -> bool {
     nal.get(1).is_some_and(|byte| byte & 0x80 != 0)
 }
 
+/// The first number (Exp-Golomb coded) after a NAL unit's header byte: the
+/// id a picture parameter set goes by. `None` for one too long to be an id
+/// or a NAL unit cut short.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn first_number(nal: &[u8]) -> Option<u32> {
+    let bit = |at: usize| Some(nal.get(1 + at / 8)? >> (7 - at % 8) & 1);
+    let mut zeros = 0;
+    while bit(zeros)? == 0 {
+        zeros += 1;
+        if zeros > 16 {
+            return None;
+        }
+    }
+    let mut rest = 0u32;
+    for at in zeros + 1..=2 * zeros {
+        rest = rest << 1 | u32::from(bit(at)?);
+    }
+    Some((1 << zeros) - 1 + rest)
+}
+
 /// Turns the byte stream into pictures' NAL units.
 #[derive(Default)]
 pub struct Assembler {
@@ -218,6 +238,24 @@ mod tests {
             frame.bgra().chunks(4).any(|pixel| pixel[..3] != [0, 0, 0]),
             "not all black"
         );
+    }
+
+    #[test]
+    fn a_parameter_sets_id_is_its_first_number() {
+        // A single 1 bit is 0; `010` is 1, `011` is 2, `00100` is 3.
+        assert_eq!(first_number(&PPS_NAL), Some(0));
+        assert_eq!(first_number(&[0x68, 0b0100_0000]), Some(1));
+        assert_eq!(first_number(&[0x68, 0b0110_0000]), Some(2));
+        assert_eq!(first_number(&[0x68, 0b0010_0000]), Some(3));
+        // Across bytes: eight zeros, a one, then eight bits.
+        assert_eq!(
+            first_number(&[0x68, 0, 0b1000_0000, 0b1000_0000]),
+            Some(256)
+        );
+        // Cut short, or no number at all.
+        assert_eq!(first_number(&[0x68]), None);
+        assert_eq!(first_number(&[0x68, 0, 0b1000_0000]), None);
+        assert_eq!(first_number(&[0x68, 0, 0, 0, 0]), None);
     }
 
     #[test]

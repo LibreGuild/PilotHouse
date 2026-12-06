@@ -40,7 +40,7 @@ use ph_ui::{Icons, MenuButton as _};
 
 use crate::actions::{
     AddFolderToWorkspace, AddProject, FinishTask, NewTask, NewWorkspace, OpenInNewWindow,
-    RemoveWorkspace, RenameWorkspace,
+    RenameWorkspace,
 };
 use crate::context_panel::ContextTab;
 use crate::workspace::{View, Workspace};
@@ -439,7 +439,7 @@ fn cards(workspace: &Workspace, live: bool, cx: &App) -> Vec<Card> {
         // The CLI a chat shows as goes with its chat; one in a terminal
         // of its own would be left running.
         let of_chat = terminal.as_ref().is_some_and(|terminal| {
-            crate::workspace_screen::cli::chat_of(agent.project, terminal, cx).is_some()
+            crate::cli_form::chat_of(agent.project, terminal, cx).is_some()
         });
         cards.push(Card {
             project: agent.project,
@@ -486,7 +486,7 @@ fn in_terminal(stored: &Session, cx: &App) -> bool {
 fn cli_summary(stored: &Session, cx: &App) -> Option<ChatSummary> {
     let running = crate::terminal_agents::TerminalAgents::of_session(stored.id, cx)?;
     let terminal = running.terminal.upgrade()?;
-    crate::workspace_screen::cli::chat_of(running.project, &terminal, cx)?;
+    crate::cli_form::chat_of(running.project, &terminal, cx)?;
     Some(ChatSummary {
         state: running.state,
         title: stored.title.clone().into(),
@@ -1678,11 +1678,22 @@ pub(crate) fn workspace_menu_items(
     if scratch {
         return menu;
     }
-    menu.separator().item(item(
-        concat!("Remove from ", ph_brand::name!()),
-        Icons::Trash,
-        || Box::new(RemoveWorkspace),
-    ))
+    // Removed where it is: opening it first would leave whoever removed
+    // another workspace looking at neither. One shown in another window
+    // comes forward there instead, as for the rest of this menu.
+    menu.separator().item(
+        PopupMenuItem::new(concat!("Remove from ", ph_brand::name!()))
+            .icon(Icon::new(Icons::Trash))
+            .on_click(move |_, window, cx| {
+                _ = workspace.update(cx, |workspace, cx| {
+                    if workspace.shown_by_another(id, cx) {
+                        workspace.open_project(id, window, cx);
+                    } else {
+                        workspace.ask_remove_project(id, window, cx);
+                    }
+                });
+            }),
+    )
 }
 
 /// A task's menu: pin it, mark it done, rename or delete it.

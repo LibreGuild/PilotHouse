@@ -152,6 +152,12 @@ pub enum FileViewEvent {
     /// The cursor jumped far (to a definition, a line): it was on this
     /// 0-based line, for Back.
     Jumped(u32),
+    /// Install this language server: run its install command where the
+    /// user sees it run.
+    InstallServer {
+        name: &'static str,
+        command: &'static str,
+    },
 }
 
 /// Whether the editor offers *Why Is This Here?*: where the build has
@@ -179,7 +185,6 @@ const AUTO_SAVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(10
 
 impl gpui_kit::EventEmitter<FileViewEvent> for FileView {}
 use ph_lsp::{Binding, LspEvent, LspManager};
-use ph_preview::rich::RichEditor;
 use ph_preview::{FilePreview, Kind, PreviewEvent, TextPreview, View};
 
 use crate::SaveFile;
@@ -286,11 +291,14 @@ pub struct FileView {
     preview: Option<Entity<TextPreview>>,
     _preview_sync: Option<Task<()>>,
     _preview_events: Option<Subscription>,
-    /// Markdown edited as formatted text (the Rich view).
-    rich: Option<Entity<RichEditor>>,
-    _rich_events: Option<Subscription>,
-    _rich_blur: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
+    /// The file's footer offers to install its language's server (see
+    /// `server_offer`).
+    server_offered: bool,
+    /// Looks for the server being installed, to start it once it is there.
+    _server_wait: Option<Task<()>>,
+    /// Find and replace in the file (⌘F).
+    find: Entity<crate::find_bar::FindBar>,
 }
 
 impl FileView {
@@ -316,8 +324,8 @@ impl FileView {
             // Colours each keystroke's line rather than the whole file.
             editor.set_highlighter_factory(crate::highlight::factory(), cx);
             editor
-                // ⌘F find and replace in the file.
-                .searchable(true)
+                // ⌘F is this view's (`find_bar`), not the editor's own panel.
+                .searchable(false)
                 .language(language)
                 .line_number(options.line_numbers)
                 .soft_wrap(options.soft_wrap)
@@ -328,6 +336,9 @@ impl FileView {
                     hard_tabs: false,
                 })
         });
+        // Find and replace: a row over the editor, open or not.
+        let find = cx.new(|cx| crate::find_bar::FindBar::new(editor.clone(), window, cx));
+        let find_shown = cx.observe(&find, |_, _, cx| cx.notify());
         // Follow changes made in Settings while the file is open.
         let preferences =
             cx.observe_global_in::<ph_theme::Preferences>(window, |this, window, cx| {
@@ -414,11 +425,11 @@ impl FileView {
             preview: None,
             _preview_sync: None,
             _preview_events: None,
-            rich: None,
-            _rich_events: None,
-            _rich_blur: None,
             label: SharedString::default(),
-            _subscriptions: vec![subscription, preferences, cursor, blur],
+            _subscriptions: vec![subscription, preferences, cursor, blur, find_shown],
+            find,
+            server_offered: false,
+            _server_wait: None,
             lsp: None,
             index: crate::code_index::CodeIndex::for_root(root),
             open_location,
@@ -465,6 +476,13 @@ impl FileView {
             lsp.update(cx, |lsp, cx| lsp.open(&self.absolute, text, cx));
             lsp.read(cx).is_open(&self.absolute)
         });
+        // No server for its language is installed: the first such file of
+        // the language offers to install it (once; see `server_offer`).
+        self.server_offered = lsp.is_none()
+            && self.lsp.is_some()
+            && self
+                .missing_server()
+                .is_some_and(|(name, _)| crate::server_offer::claim(name, &self.absolute));
         let (here, open) = (self.absolute.clone(), self.open_location.clone());
         // The folder's index is read ahead, off the UI thread, so the first
         // Ctrl+click does not wait for it.
@@ -1263,14 +1281,6 @@ impl FileView {
         if !self.kind.views().contains(&view) {
             return;
         }
-        // Leaving the rich editor, its last keystrokes go to the text first.
-        if self.view == View::Rich
-            && view != View::Rich
-            && let Some(rich) = self.rich.clone()
-        {
-            let text = rich.update(cx, |rich, cx| rich.text(cx));
-            self.replace_text(text, window, cx);
-        }
         self.view = view;
         if let Ok(mut views) = LAST_VIEWS.lock() {
             views.insert(self.kind, view);
@@ -1299,35 +1309,6 @@ impl FileView {
         if !self.shows_preview() {
             return;
         }
-        if self.view == View::Rich {
-            let rich = match &self.rich {
-                Some(rich) => rich.clone(),
-                None => {
-                    let path = self.absolute.clone();
-                    let rich = cx.new(|cx| RichEditor::new(path, cx));
-                    self._rich_events = Some(cx.subscribe_in(
-                        &rich,
-                        window,
-                        |this, _, event: &PreviewEvent, window, cx| {
-                            this.on_preview(event, window, cx)
-                        },
-                    ));
-                    // Auto save "when leaving the editor", for this editor.
-                    let focus = rich.read(cx).focus_handle(cx);
-                    self._rich_blur =
-                        Some(cx.on_focus_out(&focus, window, |this, _, window, cx| {
-                            if this.auto_save(cx) == ph_theme::AutoSave::OnFocusLoss {
-                                this.save_by_itself(window, cx);
-                            }
-                        }));
-                    self.rich = Some(rich.clone());
-                    rich
-                }
-            };
-            let text = self.editor.read(cx).value().to_string();
-            rich.update(cx, |rich, cx| rich.set_text(&text, cx));
-            return;
-        }
         let preview = match &self.preview {
             Some(preview) => preview.clone(),
             None => {
@@ -1354,10 +1335,7 @@ impl FileView {
         self._preview_sync = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PREVIEW_DELAY).await;
             _ = this.update(cx, |this, cx| {
-                let (Some(preview), true) = (
-                    this.preview.clone(),
-                    this.shows_preview() && this.view != View::Rich,
-                ) else {
+                let (Some(preview), true) = (this.preview.clone(), this.shows_preview()) else {
                     return;
                 };
                 let text: Arc<str> = this.editor.read(cx).value().as_ref().into();
@@ -1403,7 +1381,7 @@ impl FileView {
         self.text_changed(cx);
         self.schedule_sync(cx);
         self.update_preview(window, cx);
-        // An edit like one typed (the rich editor's, a reformat): setting
+        // An edit like one typed (a reformat): setting
         // the text tells nobody.
         self.schedule_auto_save(window, cx);
         cx.notify();
@@ -1504,7 +1482,6 @@ impl FileView {
             self.auto_save_due = true;
             return;
         }
-        self.take_rich_text(window, cx);
         if self.saves_by_itself(cx) {
             self.write(false, window, cx).detach();
         }
@@ -1526,14 +1503,6 @@ impl FileView {
             && self.save_error.is_none()
     }
 
-    /// The rich editor's last keystrokes, before its timer brings them.
-    fn take_rich_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let (Some(rich), View::Rich) = (self.rich.clone(), self.view) {
-            let text = rich.update(cx, |rich, cx| rich.text(cx));
-            self.replace_text(text, window, cx);
-        }
-    }
-
     /// Writes the text to the file. Resolves to whether it was saved (a
     /// failure shows in the footer).
     pub fn save_file(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
@@ -1546,7 +1515,6 @@ impl FileView {
         if self.content != Content::Text || self.not_utf8 {
             return Task::ready(false);
         }
-        self.take_rich_text(window, cx);
         // The text being written; typing on meanwhile stays unsaved.
         let text = self.editor.read(cx).text().clone();
         let path = self.absolute.clone();
@@ -2203,14 +2171,6 @@ fn editor_menu(
 impl Render for FileView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match &self.content {
-            Content::Text
-                if self.view == View::Rich && self.shows_preview() && self.rich.is_some() =>
-            {
-                self.rich
-                    .clone()
-                    .map(|rich| rich.into_any_element())
-                    .unwrap_or_else(|| div().into_any_element())
-            }
             Content::Text if self.shows_preview() && self.preview.is_some() => {
                 let preview = self.preview.clone().map(|p| p.into_any_element());
                 let editor = self.render_editor(cx);
@@ -2250,6 +2210,16 @@ impl Render for FileView {
         v_flex()
             .key_context(FILE_VIEW_CONTEXT)
             .on_action(cx.listener(Self::save))
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::component::input::Search, window, cx| {
+                    this.show_find(false, window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &gpui_kit::component::input::Replace, window, cx| {
+                    this.show_find(true, window, cx)
+                },
+            ))
             .on_action(cx.listener(Self::find_references))
             .on_action(cx.listener(Self::rename_symbol))
             .on_action(cx.listener(Self::show_outline))
@@ -2334,13 +2304,44 @@ impl Render for FileView {
                 this.children(self.render_lone_toolbar(cx))
             })
             .child(div().flex_1().min_h_0().child(body))
-            .when(is_text, |this| this.child(self.render_footer(cx)))
+            // The offer to install the language's server: a line of its
+            // own over the footer, so it is read whole in a narrow pane.
+            .when(is_text, |this| {
+                this.children(self.render_server_offer(cx))
+                    .child(self.render_footer(cx))
+            })
     }
 }
 
 impl FileView {
     /// The code editor.
+    /// Opens find (and replace) over the editor. A file shown rendered
+    /// alone goes to its text first: that is what is searched.
+    fn show_find(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content != Content::Text {
+            return;
+        }
+        if !self.shows_editor() {
+            self.set_view(View::Source, window, cx);
+        }
+        self.find
+            .update(cx, |find, cx| find.show(replacing, window, cx));
+    }
+
+    /// The editor, with the find bar over it while that is open.
     fn render_editor(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let editor = self.render_editor_alone(cx);
+        if self.content != Content::Text || !self.find.read(cx).is_open() {
+            return editor;
+        }
+        v_flex()
+            .size_full()
+            .child(self.find.clone())
+            .child(div().flex_1().min_h_0().child(editor))
+            .into_any_element()
+    }
+
+    fn render_editor_alone(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let markdown = self.kind == Kind::Markdown;
         match &self.content {
             Content::Text => div()
@@ -2443,14 +2444,14 @@ impl FileView {
         if !text[cursor..].starts_with('\n') && cursor != text.len() {
             return;
         }
-        let Some(next) = ph_preview::rich::blocks::continue_list(&text[line_start..cursor]) else {
+        let Some(next) = ph_preview::blocks::continue_list(&text[line_start..cursor]) else {
             return;
         };
         self.editor.update(cx, |editor, cx| match next {
-            ph_preview::rich::blocks::Continue::Item(prefix) => {
+            ph_preview::blocks::Continue::Item(prefix) => {
                 editor.insert(format!("\n{prefix}"), window, cx);
             }
-            ph_preview::rich::blocks::Continue::End => {
+            ph_preview::blocks::Continue::End => {
                 editor.set_selected_range(line_start..cursor, cx);
                 editor.insert("", window, cx);
             }
@@ -2545,18 +2546,7 @@ impl FileView {
                         let view = view.clone();
                         item("Find in this file", Icon::new(IconName::Search)).on_click(
                             move |_, window, cx| {
-                                // The find bar is the editor's: it opens
-                                // once the editor has the keyboard.
-                                _ = view.update(cx, |view, cx| {
-                                    view.editor
-                                        .update(cx, |editor, cx| editor.focus(window, cx))
-                                });
-                                window.defer(cx, |window, cx| {
-                                    window.dispatch_action(
-                                        Box::new(gpui_kit::component::input::Search),
-                                        cx,
-                                    )
-                                });
+                                _ = view.update(cx, |view, cx| view.show_find(false, window, cx));
                             },
                         )
                     });
@@ -2639,7 +2629,7 @@ impl FileView {
         )
     }
 
-    /// Source, preview, both (or rich, for Markdown): a segmented switch.
+    /// Source, preview or both: a segmented switch.
     fn render_view_switch(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let views = self.kind.views();
         if self.content != Content::Text || views.len() < 2 {
@@ -2664,7 +2654,6 @@ impl FileView {
                             View::Source => "The file's text",
                             View::Preview => "The file rendered",
                             View::Split => "The text and the rendering side by side",
-                            View::Rich => "Edit the document as formatted text",
                         }))
                         .on_click(
                             cx.listener(move |this, _, window, cx| this.set_view(view, window, cx)),
@@ -2831,17 +2820,27 @@ impl FileView {
                 )))
             })
             .children(self.server_status(cx).map(|(label, tip, problem)| {
+                use gpui_kit::StatefulInteractiveElement as _;
+                // One that can be installed from here says so when pressed.
+                let installs = !problem && self.missing_server_to_install(cx).is_some();
                 div()
                     .id("language-server")
                     .flex_none()
                     .when(problem, |this| this.text_color(cx.theme().warning))
                     .child(label)
                     .when_some(tip, |this, tip| {
-                        use gpui_kit::StatefulInteractiveElement as _;
                         this.tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(ph_ui::tip(tip.clone()))
                                 .build(window, cx)
                         })
+                    })
+                    .when(installs, |this| {
+                        this.cursor_pointer()
+                            .hover(|style| style.text_color(cx.theme().foreground))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.server_offered = !this.server_offered;
+                                cx.notify();
+                            }))
                     })
             }))
             .when(self.not_utf8, |this| {
@@ -2903,6 +2902,114 @@ impl FileView {
                 false,
             ),
         })
+    }
+
+    /// The server this file's language would have, and the command that
+    /// installs it, when there is such a command.
+    fn missing_server(&self) -> Option<(&'static str, &'static str)> {
+        ph_lsp::servers::candidates(&self.absolute)
+            .find_map(|spec| Some((spec.name, spec.install_command()?)))
+    }
+
+    /// [`Self::missing_server`], while no server runs for the file.
+    fn missing_server_to_install(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<(&'static str, &'static str)> {
+        let lsp = self.lsp.as_ref()?;
+        if lsp.read(cx).server_for(&self.absolute).is_some() {
+            return None;
+        }
+        self.missing_server()
+    }
+
+    /// The offer to install the file's language server, a line over the
+    /// footer (which says *No language server*): what it is for, **Install** (its
+    /// command, which the tooltip says, runs in the terminal) and a cross
+    /// for not now.
+    fn render_server_offer(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if !self.server_offered {
+            return None;
+        }
+        let (name, command) = self.missing_server_to_install(cx)?;
+        Some(
+            h_flex()
+                .id("server-offer")
+                .flex_none()
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Install the {name} language server?")),
+                )
+                .child(
+                    Button::new("server-install")
+                        .primary()
+                        .xsmall()
+                        .label("Install")
+                        .tooltip(format!(
+                            "For errors, hover and completion. Runs in the terminal: {command}"
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::server_offer::answered(name);
+                            this.server_offered = false;
+                            cx.emit(FileViewEvent::InstallServer { name, command });
+                            this.await_server(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("server-not-now")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Not now")
+                        .accessibility_label("Not now")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::server_offer::answered(name);
+                            this.server_offered = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The server is being installed: looked for every few seconds for a
+    /// few minutes, and the file is opened on it once it is there, so
+    /// errors and hover come without opening the file again.
+    fn await_server(&mut self, cx: &mut Context<Self>) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(4);
+        const LOOKS: usize = 90;
+        let path = self.absolute.clone();
+        self._server_wait = Some(cx.spawn(async move |this, cx| {
+            for _ in 0..LOOKS {
+                cx.background_executor().timer(EVERY).await;
+                let (looked, file) = (cx.background_executor().clone(), path.clone());
+                let found = looked
+                    .spawn(async move { ph_lsp::servers::find(&file).is_some() })
+                    .await;
+                if !found {
+                    continue;
+                }
+                _ = this.update(cx, |this, cx| {
+                    if this.content == Content::Text {
+                        let text = this.editor.read(cx).value().to_string();
+                        this.attach_lsp(&text, cx);
+                        cx.notify();
+                    }
+                });
+                break;
+            }
+        }));
     }
 
     /// Closes the file on its language server (the tab is going away).

@@ -15,6 +15,11 @@
 //!   file held as it left (a mark); what the file holds after it was said
 //!   in the CLI, and is added to the chat's transcript when it comes back.
 //!
+//! Every place that shows a chat panel has this (a workspace's screen,
+//! Reviews, the chat beside a deck, a board or a video): [`CliForm`] is
+//! attached to the panel, acts on its switch, and tells whoever shows the
+//! panel what it cannot do itself ([`CliFormEvent`]).
+//!
 //! The CLI's terminal belongs to the chat: it is among the workspace's
 //! agent terminals (`TerminalHub::agent_terminals`), not the Terminal
 //! tab's, and is followed like any agent CLI (`terminal_agents`), bound to
@@ -26,15 +31,18 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Result, anyhow, bail};
-use gpui_kit::{AnyWindowHandle, EntityId, Focusable as _, Subscription, Task, WeakEntity};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EntityId, EventEmitter, Focusable as _, Subscription,
+    Task, WeakEntity, Window,
+};
 use ph_agent::cli_transcript::{self, Record};
-use ph_agent::{ChatState, CliView, Form};
+use ph_agent::{ChatPanel, ChatPanelEvent, ChatState, CliView, Form};
 use ph_store::Store;
 use ph_store::projects::ProjectId;
 use ph_store::sessions::{Session, SessionId};
 use ph_terminal::{Terminal, TerminalHub, TerminalView, TerminalViewEvent};
 
-use super::*;
+use crate::AppState;
 use crate::terminal_agents::{self, Launch, TerminalAgents};
 
 /// The setting that keeps, for each session now in its CLI form, how many
@@ -43,7 +51,7 @@ const MARKS: &str = "chat.cli_marks";
 
 /// The views of the agent programs this window's chat shows, by terminal.
 /// A view holds its terminal, so one is let go when its terminal closes.
-pub(super) type CliViews = Rc<RefCell<HashMap<EntityId, (Entity<TerminalView>, Subscription)>>>;
+type CliViews = Rc<RefCell<HashMap<EntityId, (Entity<TerminalView>, Subscription)>>>;
 
 /// The terminal of the agent program session `session` shows as, while it
 /// is open: one of the workspace's agent terminals, bound to the session.
@@ -105,16 +113,121 @@ fn set_mark(store: &Store, session: SessionId, mark: Option<usize>) {
     }
 }
 
-impl WorkspaceScreen {
+/// The other form of the sessions of one chat panel.
+pub(crate) struct CliForm {
+    chat: Entity<ChatPanel>,
+    /// The workspace (or space) the panel's sessions are of.
+    project: ProjectId,
+    /// Where a session that has no folder of its own works.
+    folder: PathBuf,
+    /// The views of the agent programs the panel shows.
+    views: CliViews,
+    /// The session on its way to its CLI (its agent's side is letting go
+    /// of the conversation): a second press starts no second program.
+    opening: Option<SessionId>,
+    /// Follows the agent terminals, once a CLI was started here.
+    _watch: Option<Subscription>,
+    _chat: Subscription,
+}
+
+/// What a [`CliForm`] leaves to whoever shows its chat panel.
+pub(crate) enum CliFormEvent {
+    /// This session shows as it is stored now (its form changed, or it was
+    /// made for a CLI): a list of the sessions is read again.
+    Shown(SessionId),
+    /// A CLI started or ended.
+    Changed,
+    /// A link was clicked in a CLI that works in `cwd`.
+    OpenLink {
+        link: ph_terminal::links::Link,
+        cwd: PathBuf,
+    },
+    /// The session goes on in this terminal already, outside the chat (it
+    /// was started by hand in the Terminal tab).
+    ShowTerminal(Entity<Terminal>),
+}
+
+impl EventEmitter<CliFormEvent> for CliForm {}
+
+impl CliForm {
+    /// Gives the sessions of `chat` (those of `project`, working in
+    /// `folder` unless they have a folder of their own) their CLI form, in
+    /// a build with terminals.
+    pub(crate) fn attach(
+        chat: &Entity<ChatPanel>,
+        project: ProjectId,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<Self>> {
+        if !ph_brand::enabled(ph_brand::Feature::Terminal) {
+            return None;
+        }
+        let views = CliViews::default();
+        let form = cx.new(|cx| Self {
+            chat: chat.clone(),
+            project,
+            folder,
+            views: views.clone(),
+            opening: None,
+            _watch: None,
+            // The panel's switch, and what is sent while a CLI shows.
+            _chat: cx.subscribe_in(
+                chat,
+                window,
+                |this: &mut Self, _, event: &ChatPanelEvent, window, cx| match event {
+                    ChatPanelEvent::ShowAs(form) => this.show_as(*form, window, cx),
+                    ChatPanelEvent::TypeInCli(text) => this.type_in_cli(text, window, cx),
+                    ChatPanelEvent::StartCli { agent, account } => {
+                        this.start_new_cli(agent, account, window, cx)
+                    }
+                    _ => {}
+                },
+            ),
+        });
+        let view = Self::cli_view(project, form.downgrade(), views);
+        chat.update(cx, |chat, _| chat.set_cli_view(view));
+        Some(form)
+    }
+
+    /// [`Self::attach`] for a chat whose owner has nothing of its own to do
+    /// about its CLI form (the chat beside a deck, a board, a video): it
+    /// draws again when a session changes form, and a web link a CLI prints
+    /// opens in the browser. The form lives as long as what is returned.
+    pub(crate) fn attach_quietly<V: 'static>(
+        chat: &Entity<ChatPanel>,
+        project: ProjectId,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Option<Subscription> {
+        let form = Self::attach(chat, project, folder, window, cx)?;
+        let events = cx.subscribe(&form, |_, _, event: &CliFormEvent, cx| match event {
+            CliFormEvent::Shown(_) | CliFormEvent::Changed => cx.notify(),
+            CliFormEvent::OpenLink {
+                link: ph_terminal::links::Link::Url(url),
+                ..
+            } => cx.open_url(url),
+            // A file a CLI names has no editor to open in here, and no
+            // Terminal tab holds a session of this chat.
+            CliFormEvent::OpenLink { .. } | CliFormEvent::ShowTerminal(_) => {}
+        });
+        Some(Subscription::join(
+            events,
+            Subscription::new(move || drop(form)),
+        ))
+    }
+
+    /// The folder its sessions work in changed (the workspace's folders
+    /// did).
+    pub(crate) fn set_folder(&mut self, folder: PathBuf) {
+        self.folder = folder;
+    }
+
     /// What the chat panel asks for the CLI of the session it shows: the
     /// view of its terminal, made the first time, with the keyboard in it
     /// (it was just asked for).
-    pub(super) fn cli_view(
-        project: ProjectId,
-        screen: WeakEntity<Self>,
-        views: CliViews,
-        handle: AnyWindowHandle,
-    ) -> CliView {
+    fn cli_view(project: ProjectId, form: WeakEntity<Self>, views: CliViews) -> CliView {
         Rc::new(move |session, window, cx| {
             let terminal = cli_terminal(project, session, cx)?;
             let id = terminal.entity_id();
@@ -122,7 +235,7 @@ impl WorkspaceScreen {
                 return Some(view.clone().into());
             }
             let view = cx.new(|cx| TerminalView::new(terminal.clone(), cx));
-            let screen = screen.clone();
+            let form = form.clone();
             let subscription = cx.subscribe(&view, move |view, event: &TerminalViewEvent, cx| {
                 // "Ask about this" is for a terminal beside the chat;
                 // here the agent would be asked about itself.
@@ -130,10 +243,8 @@ impl WorkspaceScreen {
                     return;
                 };
                 let cwd = view.read(cx).terminal().read(cx).cwd().to_path_buf();
-                let (screen, link) = (screen.clone(), link.clone());
-                _ = handle.update(cx, |_, window, cx| {
-                    _ = screen.update(cx, |this, cx| this.open_link(&link, Some(&cwd), window, cx));
-                });
+                let link = link.clone();
+                _ = form.update(cx, |_, cx| cx.emit(CliFormEvent::OpenLink { link, cwd }));
             });
             view.read(cx).focus_handle(cx).focus(window, cx);
             views.borrow_mut().insert(id, (view.clone(), subscription));
@@ -143,14 +254,14 @@ impl WorkspaceScreen {
 
     /// The chat panel's switch: the session in front goes on in its other
     /// form. A switch that cannot be made now says why and changes nothing.
-    pub(super) fn show_as(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_as(&mut self, form: Form, window: &mut Window, cx: &mut Context<Self>) {
         if !ph_brand::enabled(ph_brand::Feature::Terminal) {
             return;
         }
         let shown = self.chat.read(cx).form();
         let done = match (shown, form) {
             (Form::Chat, Form::Cli) => self.chat_to_cli(window, cx),
-            (Form::Cli, Form::Cli) => self.continue_cli(window, cx),
+            (Form::Cli, Form::Cli) => self.continue_cli(cx),
             (Form::Cli, Form::Chat) => self.cli_to_chat(false, window, cx),
             (Form::Chat, Form::Chat) => Ok(()),
         };
@@ -167,7 +278,7 @@ impl WorkspaceScreen {
         // Asked for again while the first is on its way (the agent's side
         // takes a few seconds to let go): one conversation, one CLI. A
         // second press started a second program on it.
-        if self.cli_opening.is_some() {
+        if self.opening.is_some() {
             return Ok(());
         }
         let store = AppState::store(cx).clone();
@@ -182,7 +293,7 @@ impl WorkspaceScreen {
             Some(session) => (session, true),
             None => {
                 let session = store.create_session(
-                    self.project.id,
+                    self.project,
                     &format!("{} session", agent.name),
                     agent.id,
                 )?;
@@ -241,7 +352,7 @@ impl WorkspaceScreen {
         self.chat.update(cx, |chat, cx| {
             chat.set_busy(Some(format!("Opening {}'s CLI…", agent.name)), cx)
         });
-        self.cli_opening = Some(session.id);
+        self.opening = Some(session.id);
         cx.spawn_in(window, async move |this, cx| {
             let mark = mark.await;
             // Never two programs on one conversation: the CLI starts once
@@ -249,7 +360,7 @@ impl WorkspaceScreen {
             // session closed).
             released.await;
             _ = this.update_in(cx, |this, window, cx| {
-                this.cli_opening = None;
+                this.opening = None;
                 set_mark(&store, session.id, Some(mark));
                 this.chat.update(cx, |chat, cx| chat.set_busy(None, cx));
                 let started = this.start_cli(
@@ -275,7 +386,7 @@ impl WorkspaceScreen {
 
     /// A new session starts in the CLI of the agent (and account of it)
     /// picked for it.
-    pub(super) fn start_new_cli(
+    pub(crate) fn start_new_cli(
         &mut self,
         agent: &str,
         account: &str,
@@ -310,14 +421,14 @@ impl WorkspaceScreen {
 
     /// A session in its CLI form whose program is not running goes on:
     /// the CLI starts again and resumes it.
-    fn continue_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    fn continue_cli(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let session = self.front_session(cx)?;
         // On its way there already (the agent's side is letting go of the
         // conversation): started now, it would be a second program on it.
-        if self.cli_opening == Some(session.id) {
+        if self.opening == Some(session.id) {
             return Ok(());
         }
-        if cli_terminal(self.project.id, session.id, cx).is_some() {
+        if cli_terminal(self.project, session.id, cx).is_some() {
             return Ok(());
         }
         // Going on already in a terminal of the Terminal tab (started
@@ -327,14 +438,14 @@ impl WorkspaceScreen {
                 .and_then(|running| running.terminal.upgrade())
         });
         if let Some(terminal) = elsewhere {
-            self.show_terminal(&terminal, window, cx);
+            cx.emit(CliFormEvent::ShowTerminal(terminal));
             return Ok(());
         }
         let cwd = session
             .cwd
             .clone()
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.project.path.clone());
+            .unwrap_or_else(|| self.folder.clone());
         let resume = session.acp_session_id.clone();
         self.start_cli(&session, cwd, resume, true, (None, None), cx)
     }
@@ -350,7 +461,7 @@ impl WorkspaceScreen {
         let session = self.front_session(cx)?;
         // Still on its way to its CLI: there is nothing to come back from
         // yet, and its mark is not kept until the CLI starts.
-        if self.cli_opening == Some(session.id) {
+        if self.opening == Some(session.id) {
             return Ok(());
         }
         let agent = ph_agent::agents::find(&session.agent_id)
@@ -403,7 +514,7 @@ impl WorkspaceScreen {
                     agent.name
                 );
             }
-            let found = crate::terminal_agents::find_session_now(session.id, cx);
+            let found = terminal_agents::find_session_now(session.id, cx);
             cx.spawn_in(window, async move |this, cx| {
                 found.await;
                 _ = this.update_in(cx, |this, window, cx| {
@@ -425,7 +536,7 @@ impl WorkspaceScreen {
         // What is known of it by now is kept first (the name the first
         // thing asked gave it, its own session): the look that keeps it
         // every second may not have come by since.
-        crate::terminal_agents::save_now(cx);
+        terminal_agents::save_now(cx);
         // The program ends first: never two on one conversation. It is
         // let go of with that: the chat's transcript is its own from here,
         // and what is kept of a CLI whose terminal went would replace it.
@@ -437,7 +548,7 @@ impl WorkspaceScreen {
             .cwd
             .clone()
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.project.path.clone());
+            .unwrap_or_else(|| self.folder.clone());
         let environment = ph_agent::profiles::Profiles::load(&store)
             .of(agent.id)
             .environment_for(&session.account);
@@ -514,34 +625,33 @@ impl WorkspaceScreen {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         // One conversation, one CLI: a session whose CLI runs has it.
-        if cli_terminal(self.project.id, session.id, cx).is_some() {
+        if cli_terminal(self.project, session.id, cx).is_some() {
             return Ok(());
         }
-        let terminals =
-            TerminalHub::agent_terminals(self.project.id, self.project.path.clone(), cx);
+        let terminals = TerminalHub::agent_terminals(self.project, self.folder.clone(), cx);
         // A CLI that ends (the user left it, it failed to start) closes
         // its terminal: its view is let go, and the chat shows that it is
         // not running.
-        if self._cli_watch.is_none() {
-            self._cli_watch = Some(cx.observe(&terminals, |this, terminals, cx| {
+        if self._watch.is_none() {
+            self._watch = Some(cx.observe(&terminals, |this, terminals, cx| {
                 let open: Vec<EntityId> = terminals
                     .read(cx)
                     .terminals()
                     .iter()
                     .map(Entity::entity_id)
                     .collect();
-                this.cli_views
+                this.views
                     .borrow_mut()
                     .retain(|terminal, _| open.contains(terminal));
                 this.chat.update(cx, |_, cx| cx.notify());
-                cx.emit(WorkspaceScreenEvent::SessionsChanged);
+                cx.emit(CliFormEvent::Changed);
                 cx.notify();
             }));
         }
         terminal_agents::launch(
             Launch {
                 agent_id: &session.agent_id,
-                project: self.project.id,
+                project: self.project,
                 cwd,
                 resume: resume.as_deref(),
                 chat: Some((session.id, named)),
@@ -555,15 +665,101 @@ impl WorkspaceScreen {
         Ok(())
     }
 
+    /// Whether what is asked of `agent` here goes to its CLI rather than
+    /// to a chat: the panel shows a session in its CLI form now, or the
+    /// agent's new sessions open as a CLI (Settings → Agents). Whoever is
+    /// in the CLI is answered there.
+    pub(crate) fn takes(&self, agent: &ph_agent::agents::AgentSpec, cx: &App) -> bool {
+        ph_agent::agents::has_cli(agent.id)
+            && (self.chat.read(cx).form() == Form::Cli
+                || ph_agent::profiles::Profiles::load(AppState::store(cx)).opens_as(agent.id)
+                    == Form::Cli)
+    }
+
+    /// Asks `agent` in its CLI what a chat would have been started for (a
+    /// review, a walkthrough, a question about some lines): `prompt`, in
+    /// `cwd`. The CLI in front takes it when it is that agent's, works
+    /// there and is at rest; otherwise a session named `title` starts in
+    /// a CLI of its own. Its session: what the agent answers is read from
+    /// it (`terminal_agents::read_reviews`).
+    pub(crate) fn ask(
+        &mut self,
+        agent: &'static ph_agent::agents::AgentSpec,
+        cwd: PathBuf,
+        title: &str,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) -> Result<Session> {
+        let store = AppState::store(cx).clone();
+        let folder = cwd.to_string_lossy().into_owned();
+        let front = self
+            .chat
+            .read(cx)
+            .shown_session(cx)
+            .filter(|_| self.chat.read(cx).form() == Form::Cli)
+            .and_then(|shown| store.session(shown.id).ok().flatten())
+            .filter(|session| {
+                session.agent_id == agent.id && session.cwd.as_deref() == Some(folder.as_str())
+            })
+            .filter(|session| {
+                cli_terminal(self.project, session.id, cx)
+                    .is_some_and(|terminal| !terminal.read(cx).has_exited())
+                    && TerminalAgents::of_session(session.id, cx).is_none_or(|running| {
+                        !matches!(running.state, ChatState::Working | ChatState::NeedsYou)
+                    })
+            });
+        let session = match front {
+            Some(session) => session,
+            None => {
+                let session = store.create_session(self.project, title, agent.id)?;
+                store.set_session_place(session.id, "terminal", Some(&folder))?;
+                let session = store.session(session.id)?.unwrap_or(session);
+                self.start_cli(&session, cwd, None, true, (None, None), cx)?;
+                self.show_session_again(session.id, cx);
+                session
+            }
+        };
+        // Held weakly: a terminal closed meanwhile is asked nothing.
+        let terminal = cli_terminal(self.project, session.id, cx)
+            .ok_or_else(|| anyhow!("{}'s CLI did not start", agent.name))?
+            .downgrade();
+        cx.spawn(async move |_, cx| {
+            // A CLI just started reads nothing yet: it is ready once it
+            // asks for pastes to be marked (every agent's does), and a
+            // paste before that would land in the shell under it. One that
+            // never asks is given it after a minute all the same.
+            let tick = std::time::Duration::from_millis(250);
+            for _ in 0..240 {
+                let ready = terminal.read_with(cx, |terminal, _| {
+                    (!terminal.has_exited()).then(|| terminal.takes_pastes())
+                });
+                match ready {
+                    Ok(Some(true)) => break,
+                    Ok(Some(false)) => cx.background_executor().timer(tick).await,
+                    // It ended, or its terminal was closed.
+                    _ => return,
+                }
+            }
+            // Its box is drawn a moment after; and Enter is its own key
+            // press, not the paste's last character.
+            cx.background_executor().timer(tick * 3).await;
+            _ = terminal.read_with(cx, |terminal, _| terminal.paste_text(&prompt));
+            cx.background_executor().timer(tick * 2).await;
+            _ = terminal.read_with(cx, |terminal, _| terminal.press_enter());
+        })
+        .detach();
+        Ok(session)
+    }
+
     /// Types `text` into the CLI of the session in front, for the user to
     /// send there (it is pasted, not entered). A session whose CLI is not
     /// running says so: nothing is typed into nowhere.
-    pub(super) fn type_in_cli(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn type_in_cli(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let terminal = self
             .chat
             .read(cx)
             .active_session_id(cx)
-            .and_then(|session| cli_terminal(self.project.id, session, cx));
+            .and_then(|session| cli_terminal(self.project, session, cx));
         let Some(terminal) = terminal else {
             use gpui_kit::component::WindowExt as _;
             window.push_notification(
@@ -573,38 +769,28 @@ impl WorkspaceScreen {
             return;
         };
         terminal.read(cx).paste_text(text);
-        if let Some((view, _)) = self.cli_views.borrow().get(&terminal.entity_id()) {
+        if let Some((view, _)) = self.views.borrow().get(&terminal.entity_id()) {
             view.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
 
     /// Closes the CLI of `session` (its program ends).
     pub(crate) fn close_cli(&mut self, session: SessionId, cx: &mut Context<Self>) {
-        let Some(terminal) = cli_terminal(self.project.id, session, cx) else {
+        let Some(terminal) = cli_terminal(self.project, session, cx) else {
             return;
         };
-        self.cli_views.borrow_mut().remove(&terminal.entity_id());
-        if let Some(terminals) = TerminalHub::existing_agent_terminals(self.project.id, cx) {
+        self.views.borrow_mut().remove(&terminal.entity_id());
+        if let Some(terminals) = TerminalHub::existing_agent_terminals(self.project, cx) {
             terminals.update(cx, |terminals, cx| terminals.close(&terminal, cx));
         }
     }
 
     /// Shows session `id` as it is stored now (its form changed).
     fn show_session_again(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        self.sessions = AppState::store(cx)
-            .sessions(self.project.id)
-            .unwrap_or_default()
-            .into();
-        let session = self
-            .sessions
-            .iter()
-            .find(|session| session.id == id)
-            .cloned();
-        self.active_session = Some(id);
+        let session = AppState::store(cx).session(id).ok().flatten();
         self.chat
             .update(cx, |chat, cx| chat.set_session(session, cx));
-        self.save_layout(cx);
-        cx.emit(WorkspaceScreenEvent::SessionsChanged);
+        cx.emit(CliFormEvent::Shown(id));
         cx.notify();
     }
 }

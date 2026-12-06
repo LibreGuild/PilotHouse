@@ -467,8 +467,10 @@ impl ChangesPanel {
         let new_file = self.review.new_file.clone();
         let stale = self.review.stale;
         let diff = Diff::new(&state)
-            // Side by side, long lines wrap so both sides stay in view.
-            .soft_wrap(split)
+            // Long lines wrap in both layouts: unwrapped, the diff's vertical
+            // bar sits on the far edge of the longest line, out of sight
+            // until scrolled all the way right.
+            .soft_wrap(true)
             .annotations(annotations)
             .render_annotation({
                 let panel = panel.clone();
@@ -510,21 +512,40 @@ impl ChangesPanel {
                 }
             });
         let (seen, files) = self.viewed_count();
-        // The changes as they are, or told in plain words: one pane, two
-        // ways to read it (where the build has explanations).
-        let explaining = self.explaining && self.explanation.is_some();
-        let which = self.explanation.is_some().then(|| {
-            TabBar::new("review-reading")
-                .segmented()
-                .xsmall()
-                .selected_index(usize::from(explaining))
-                .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                    this.explaining = *ix == 1;
-                    cx.notify();
-                }))
-                .child(Tab::new().label("Changes"))
-                .child(Tab::new().label("Explanation"))
+        // The changes as they are, what a review found in them, or what
+        // they do told in plain words: one pane, read one way at a time.
+        let reading = self.shown_reading();
+        let mut readings = vec![(Reading::Changes, SharedString::from("Changes"))];
+        if !self.findings.is_empty() {
+            readings.push((
+                Reading::Findings,
+                format!("Findings {}", self.findings.len()).into(),
+            ));
+        }
+        if self.explanation.is_some() {
+            readings.push((Reading::Explanation, "Explanation".into()));
+        }
+        let which = (readings.len() > 1).then(|| {
+            let order: Vec<Reading> = readings.iter().map(|(reading, _)| *reading).collect();
+            let shown = order.iter().position(|one| *one == reading).unwrap_or(0);
+            readings.into_iter().fold(
+                TabBar::new("review-reading")
+                    .segmented()
+                    .xsmall()
+                    .selected_index(shown)
+                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                        if let Some(reading) = order.get(*ix) {
+                            this.reading = *reading;
+                            cx.notify();
+                        }
+                    })),
+                |bar, (_, label)| bar.child(Tab::new().label(label)),
+            )
         });
+        if reading == Reading::Findings {
+            return self.render_findings(which, cx);
+        }
+        let explaining = reading == Reading::Explanation;
         if explaining {
             let bar = h_flex()
                 .flex_none()
@@ -644,6 +665,192 @@ impl ChangesPanel {
             .child(div().flex_1().min_h_0().child(diff))
             .test_support()
             .into_any_element()
+    }
+}
+
+impl ChangesPanel {
+    /// What an agent's review of the changes found, each finding read in
+    /// full: what goes wrong, where (a click shows the line in the diff),
+    /// why it matters and how to fix it. One is given to the agent, or
+    /// all; one that is no problem is dismissed.
+    fn render_findings(&self, which: Option<TabBar>, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::text::TextView;
+        let count = self.findings.len();
+        let muted = cx.theme().muted_foreground;
+        let bar = h_flex()
+            .flex_none()
+            .h_9()
+            .px_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .children(which)
+            .child(div().flex_1())
+            .child(
+                Button::new("fix-findings")
+                    .small()
+                    .primary()
+                    .label(if count == 1 {
+                        "Fix with agent".to_string()
+                    } else {
+                        format!("Fix all {count} with agent")
+                    })
+                    .tooltip("Give every finding to the chat in front, as one message")
+                    .on_click(cx.listener(|this, _, _, cx| this.fix_findings(None, cx))),
+            );
+        let markdown = |id: String, text: &str| {
+            TextView::markdown(
+                SharedString::from(id),
+                ph_ui::markdown::guarded(text).into_owned(),
+            )
+            .selectable(true)
+        };
+        let cards = self.findings.iter().map(|finding| {
+            let label = finding.label.clone();
+            let color = severity_color(&finding.severity, cx);
+            let place = (!finding.path.is_empty()).then(|| {
+                let (path, line) = (finding.path.clone(), finding.line);
+                Button::new(SharedString::from(format!("finding-place-{label}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(ph_ui::Icons::FileText)
+                    .label(match line {
+                        Some(line) => format!("{path}:{line}"),
+                        None => path.clone(),
+                    })
+                    .tooltip("Show it in the changes")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_finding_place(path.clone(), line, cx)
+                    }))
+            });
+            v_flex()
+                .id(SharedString::from(format!("finding-{label}")))
+                .gap_2()
+                .p_3()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .mt_0p5()
+                                .px_1p5()
+                                .rounded(cx.theme().radius)
+                                .bg(color.opacity(0.12))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(color)
+                                .child(format!("{label} · {}", finding.severity)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .child(finding.title.clone()),
+                        ),
+                )
+                .children(place.map(|place| h_flex().child(place)))
+                .when(!finding.body.trim().is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_sm()
+                            .child(markdown(format!("finding-body-{label}"), &finding.body)),
+                    )
+                })
+                .when(!finding.fix.trim().is_empty(), |this| {
+                    this.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .child("How to fix it"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(markdown(format!("finding-fix-{label}"), &finding.fix)),
+                            ),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new(SharedString::from(format!("finding-fix-one-{label}")))
+                                .small()
+                                .outline()
+                                .label("Fix with agent")
+                                .on_click(cx.listener({
+                                    let label = label.clone();
+                                    move |this, _, _, cx| this.fix_findings(Some(&label), cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("finding-dismiss-{label}")))
+                                .small()
+                                .ghost()
+                                .label("Dismiss")
+                                .tooltip("Not a problem: take it off the list")
+                                .on_click(cx.listener({
+                                    let label = label.clone();
+                                    move |this, _, _, cx| this.dismiss_finding(&label, cx)
+                                })),
+                        ),
+                )
+        });
+        v_flex()
+            .id("git-findings")
+            .size_full()
+            .bg(cx.theme().background)
+            .child(bar)
+            .child(
+                div()
+                    .id("git-findings-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .child(v_flex().gap_3().children(cards)),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    /// Shows where a finding is in the changes: its file, at its line.
+    fn show_finding_place(&mut self, path: String, line: Option<u32>, cx: &mut Context<Self>) {
+        self.reading = Reading::Changes;
+        self.select_file(path.clone(), cx);
+        let Some(line) = line else {
+            return;
+        };
+        let position = DiffLinePosition::new(path, DiffSide::Modified, line as usize);
+        if self.review.goto.is_some() {
+            // The diff is being read anew: it goes there once drawn.
+            self.review.goto = Some(Goto::Line(position));
+        } else {
+            self.review
+                .state
+                .update(cx, |state, cx| state.scroll_to_line(position, cx));
+        }
+    }
+}
+
+/// The colour a finding's severity is told by.
+fn severity_color(severity: &str, cx: &App) -> gpui_kit::Hsla {
+    match severity {
+        "critical" => cx.theme().danger,
+        "major" => cx.theme().warning,
+        "minor" => cx.theme().info,
+        _ => cx.theme().muted_foreground,
     }
 }
 
